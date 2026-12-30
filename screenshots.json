@@ -1,0 +1,145 @@
+{
+  "schema": 1,
+  "generatedAt": "2026-12-29T15:02:48.239Z",
+  "plugin": {
+    "name": "dsh-master-dicklup",
+    "version": "1.0.0"
+  },
+  "host": {
+    "name": "DeepSeek Harness",
+    "version": "0.4.0-rc.1",
+    "surface": "DSH Web GUI served by the desktop host runtime, isolated temporary profile"
+  },
+  "capture": {
+    "timezone": "Asia/Shanghai",
+    "date": "2026-12-29",
+    "viewport": {
+      "width": 1440,
+      "height": 900,
+      "deviceScaleFactor": 1
+    },
+    "method": "Chromium DevTools Page.captureScreenshot against a real DSH host with the locally built public plugin candidate; no compositing, no AI-generated UI, no post-capture drawing.",
+    "directory": "assets/screenshots"
+  },
+  "demoData": {
+    "synthetic": true,
+    "project": "demo-project",
+    "tasks": [
+      "T901",
+      "T902",
+      "T903",
+      "T904"
+    ],
+    "members": [
+      "demo-project.writer",
+      "demo-project.checker"
+    ],
+    "modelSelectorReadout": "Mock 1 · Mock (demo)",
+    "note": "The project name, task ids/titles, member names, replies, deliverables and token readout are synthetic test data produced by a local mock model driver on an isolated demo profile. They are not a real business project and involve no real LLM call or real customer data."
+  },
+  "desensitization": {
+    "reviewedByVision": true,
+    "reviewMethod": "Every final PNG was opened and visually inspected in full (1440x900) before inclusion.",
+    "onlyApplicationWindow": true,
+    "containsDesktopOrTaskbar": false,
+    "containsRealProjectNames": false,
+    "containsRealTaskIdsOrSessionUuids": false,
+    "containsAbsolutePathsOrUsernames": false,
+    "containsTokensOrSecrets": false,
+    "containsCustomerOrBusinessData": false,
+    "pngAncillaryChunks": 0,
+    "pngMetadataStripped": true,
+    "pixelPreservingStripVerified": true,
+    "limits": [
+      "Screenshots show a demo project with synthetic data, including a deliberate Mock model label; they are not a benchmark or a real deployment screenshot.",
+      "Brand logo/banner assets are documentation graphics derived from the owner-provided logo sources, not UI screenshots."
+    ]
+  },
+  "screenshots": [
+    {
+      "id": "overview",
+      "file": "assets/screenshots/overview.png",
+      "role": "project-overview",
+      "capturedAt": "2026-12-29T22:55:00+08:00",
+      "sourceCapture": "G4/demo/probe-overview-clean.png",
+      "alt": {
+        "en": "Dicklup Master project overview: a demo project card with its goal, task-state counters, latest progress and an accepted result with a complete-evidence badge",
+        "zh": "迪乐普总管项目总览：一个 demo 项目卡片，显示项目目标、各状态任务计数、最近进展，以及带“证据完整”标记的已验收成果"
+      },
+      "caption": {
+        "en": "Project overview: one card per project with goal, task-state counters, latest progress and accepted results.",
+        "zh": "项目总览：每个项目一张卡片，显示目标、各状态计数、最近进展和已验收成果。"
+      },
+      "shows": [
+        "project goal",
+        "task-state counters",
+        "latest progress T904",
+        "accepted result T901 with complete-evidence badge"
+      ],
+      "width": 1440,
+      "height": 900,
+      "bytes": 45145,
+      "sha256": "8200deef508e058b1487edc2a22f8b8ec8fdf4fce48f6601ef18786cbc63f99a",
+      "pngChunks": "IHDR+IDAT+IEND",
+      "ancillaryChunks": [],
+      "crop": "none"
+    },
+    {
+      "id": "board-stages",
+      "file": "assets/screenshots/board-stages.png",
+      "role": "board-task-states-and-ask-card",
+      "capturedAt": "2026-12-29T23:00:53+08:00",
+      "sourceCapture": "G4/drafts/screenshots-work/02-board-stages.png",
+      "alt": {
+        "en": "Dicklup Master board task list showing a waiting-for-user question card with two answer options, plus pending-acceptance, in-progress and done task rows",
+        "zh": "迪乐普总管看板任务列表：一张带两个选项的“等你定”问卡，以及“待验收”“进行中”“完成”三种状态的任务行"
+      },
+      "caption": {
+        "en": "Board task states and a user question card: waiting-for-user, pending-acceptance, in-progress and done; the ask card shows the options supplied by dlp_ask_user.",
+        "zh": "看板任务状态与“等你定”问卡：等你定、待验收、进行中、完成四种状态；问卡选项来自 dlp_ask_user。"
+      },
+      "shows": [
+        "project filter/search controls",
+        "ask card Q1229-1 with options",
+        "T903 waiting-for-user",
+        "T904 pending-acceptance",
+        "T902 in-progress",
+        "T901 done"
+      ],
+      "width": 1440,
+      "height": 900,
+      "bytes": 84548,
+      "sha256": "374388212a17762a19fa004af3db31fb3e487f9f6d37278e4d899622ac43b2df",
+      "pngChunks": "IHDR+IDAT+IEND",
+      "ancillaryChunks": [],
+      "crop": "none"
+    },
+    {
+      "id": "progress",
+      "file": "assets/screenshots/progress.png",
+      "role": "project-pulse-and-activity-feed",
+      "capturedAt": "2026-12-29T23:00:52+08:00",
+      "sourceCapture": "G4/drafts/screenshots-work/03-progress.png",
+      "alt": {
+        "en": "Dicklup Master project pulse and activity feed listing dispatch, report, question and acceptance events for demo tasks T901 to T904",
+        "zh": "迪乐普总管“项目脉搏”与“进展流”：按时间列出 demo 任务 T901 至 T904 的派活、回报、提问与验收通过事件"
+      },
+      "caption": {
+        "en": "Project pulse and activity feed: goal and task-state counters above a chronological stream of dispatch, report, question and acceptance events.",
+        "zh": "“项目脉搏”与“进展流”：上方汇总项目目标与任务状态计数，下方按时间列出派活、回报、提问、验收通过等事件。"
+      },
+      "shows": [
+        "project pulse goal and counters",
+        "activity feed: report/dispatch/question/acceptance",
+        "9 events"
+      ],
+      "width": 1440,
+      "height": 900,
+      "bytes": 98071,
+      "sha256": "ca6f560019e9a570d9e0e1361fe00e67b48c6098ca2e0b3059f03cc8bfef68a3",
+      "pngChunks": "IHDR+IDAT+IEND",
+      "ancillaryChunks": [],
+      "crop": "none"
+    }
+  ]
+}

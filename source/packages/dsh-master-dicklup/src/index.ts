@@ -1,0 +1,1481 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { execFileSync } from 'node:child_process';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { MemoryLayer } from 'dsh-master-devlog';
+import { Store } from './store.ts';
+import { HANDOVER_READ_TOOLS } from './handover-schema.ts';
+import { Delivery, SOURCE_KIND } from './delivery.ts';
+import { Core, ToolInputError, TERMINAL_TASK_STATES, MASTER_ID, type ToolSpec } from './core.ts';
+import { DshPorts, PRESET_IDS } from './dsh-port.ts';
+import { toolOutput } from './tool-output.ts';
+import { pausedInfo, setPaused } from './pause.ts';
+import { resolveLegacyMode, masterPresetOf, stillSelected, type LegacyMode } from './release-defaults.ts';
+import { guardDecision, bashWriteTargets, fileToolTarget, effectiveCwd } from './guard.ts';
+import { pwshWriteTargets } from './guard-pwsh.ts';
+import { denyText, fsConflict, CONFLICT_HINT, rel as relPath } from './claims.ts';
+import { waitService } from './services.ts';
+import { tryStateLock, takeoverReasonText } from './lock.ts';
+import { applyLocked } from './locked-mode.ts';
+import { systemClock, bjtIso, bjtStamp } from './time.ts';
+import { rolePrompt } from './prompts.ts';
+import { Patrol } from './patrol.ts';
+import { HeavyQueue, LOG_READ_HINT } from './heavy.ts';
+import { FilePushGate, topicPriors, scheduleStep, isSafetyNetDelivery } from './recall-push.ts';
+import { PanelService, PanelError } from './panel-service.ts';
+import { validateAction, checkPost, readLimited, drain, PANEL_LIMITS } from './panel-api.ts';
+import { Attribution } from './attrib.ts';
+import { doctor } from './doctor.ts';
+import { WaitingTracker, track, waitTitle } from './waiting.ts';
+import { MasterNowTracker } from './status-bar.ts';
+import { buildOverview, projectPulse, type PulseDeps } from './overview.ts';
+import { projectStream, searchProject } from './progress.ts';
+import { schedEntries, schedCreateEvery, schedDelete, normEntry, stalePatrolScheduleIds } from './schedule-compat.ts';
+import { ProjectRegistry, projectPaths, memberPrefixOf, projectDotDir, findProjectRoot, gitExclude, claimOwner, type ProjectRow } from './projects.ts';
+import { HOST_MODEL_SELECTION_PATH, NO_ALLOWED_MODELS } from './model-hints.ts';
+import type { Price, PricingConfig } from './cost.ts';
+import { BRAND } from './brand.ts';
+export const name = BRAND.pluginId;
+export const inject = ['agents', 'sessionController', 'sessionPersistence', 'workspaceRegistry', 'tools', 'webServer', 'connection', 'permissionPresets', 'systemPrompt'];
+export interface Config {
+    directToMember?: boolean;
+    stateDir?: string;
+    masterCwd?: string;
+    idleGraceMs?: number;
+    roadmapIdleDelayMs?: number;
+    pumpIntervalMs?: number;
+    permissionPreset?: string;
+    secretPaths?: string[];
+    credentialPaths?: string[];
+    projectMasterPreset?: string;
+    projectMemberPreset?: string;
+    sessionModel?: {
+        provider: string;
+        model: string;
+    };
+    memberModels?: {
+        allowed?: Array<{
+            provider: string;
+            model: string;
+            note?: string;
+            price?: Price;
+        }>;
+    };
+    pricing?: PricingConfig;
+    rate?: {
+        perMinute?: number;
+        maxBytes?: number;
+        maxAttempts?: number;
+        backoffMs?: number;
+    };
+    patrol?: {
+        intervalMs?: number;
+        stallMs?: number;
+        longRunMs?: number;
+        firstBackupMs?: number;
+        waitMs?: number;
+        rescanMs?: number;
+        heavyStuckMs?: number;
+        reviewStallMs?: number;
+    };
+    heavySkipAhead?: boolean;
+    scheduleEverySeconds?: number;
+    handoverDrainMs?: number;
+    autoRecall?: {
+        byFile?: boolean;
+        byTopic?: boolean;
+    };
+    legacy?: LegacyMode;
+    projects?: boolean;
+    debugControl?: boolean;
+    faultFile?: string;
+    fakeScheduleDelayMs?: number;
+    fakeFreeGb?: number;
+}
+const EXEC_DENY = ['send_message', 'list_agents', 'interrupt_agent', 'schedule_create', 'schedule_update', 'schedule_delete'];
+const PUSH_FILE = '[dsh-master-dicklup 前情提醒（自动推送，不是用户说的，也不是执行失败）]';
+const PUSH_TOPIC = '[dsh-master-dicklup 相关前情（自动推送，不是用户说的）]';
+export const MASTER_PRESET = BRAND.presetMasterId;
+export const LEGACY = 'legacy';
+function deepFreeze<T>(o: T): T { if (o && typeof o === 'object') {
+    Object.freeze(o);
+    for (const v of Object.values(o))
+        deepFreeze(v);
+} return o; }
+const textOf = (m: any) => (m?.content ?? []).map((c: any) => c?.text ?? '').join('');
+export interface Unit {
+    key: string;
+    project?: ProjectRow;
+    store: Store;
+    mem: MemoryLayer;
+    delivery: Delivery;
+    core: Core;
+    attrib: Attribution;
+    patrol: Patrol;
+    panel: PanelService;
+    filePush: FilePushGate;
+    pushed: Map<string, Set<string>>;
+    backupDir: string;
+}
+export function apply(ctx: any, config: Config = {}): void {
+    const home = process.env.DSH_HOME?.trim() || path.join(os.homedir(), '.dsh');
+    const stateDir = path.resolve(config.stateDir ?? path.join(home, BRAND.stateDirName));
+    const lock = tryStateLock(stateDir);
+    if (!lock.ok) {
+        applyLocked(ctx, lock.locked, {
+            isMaster: (agent: any) => agent?.id === MASTER_ID || agent?.session?.header?.agentPreset === MASTER_PRESET,
+            log: (msg: string) => { const l = ctx.logger; (l?.error ?? l?.warn ?? l?.info)?.call(l, `[dsh-master-dicklup] ${msg}`); },
+        });
+        if (config.debugControl)
+            registerLockedDebug(ctx);
+        return;
+    }
+    ctx.effect(() => lock.release);
+    const ports = new DshPorts(ctx, { sessionModel: config.sessionModel, permissionPreset: config.permissionPreset ?? 'danger-full-access', memberModels: config.memberModels?.allowed, pricing: config.pricing }, config.faultFile);
+    const r = config.rate ?? {};
+    const deliveryOpts = {
+        ...(r.perMinute ? { ratePerMinute: r.perMinute } : {}), ...(r.maxBytes ? { maxBytes: r.maxBytes } : {}),
+        ...(r.maxAttempts ? { maxAttempts: r.maxAttempts } : {}), ...(r.backoffMs ? { backoffMs: r.backoffMs } : {}),
+    };
+    const log = (msg: string, ...args: unknown[]) => ctx.logger?.info?.(`[dsh-master-dicklup] ${msg}`, ...args);
+    const warn = (msg: string, ...args: unknown[]) => ctx.logger?.warn?.(`[dsh-master-dicklup] ${msg}`, ...args);
+    const env = { DSH_HOME: home, HOME: os.homedir() };
+    const secretPaths = config.secretPaths ?? [path.join(home, 'logs')];
+    const credentialPaths = [...new Set([path.join(home, '.credentials.yaml'), path.join(home, '.env'), path.join(home, 'liveshare'), ...(config.credentialPaths ?? []).map(p => path.resolve(home, p))])];
+    const cwdOf = (agent: any): string | undefined => {
+        try {
+            return ctx.get?.('workingDirectory')?.get(agent.session) ?? agent?.session?.header?.cwd;
+        }
+        catch {
+            return agent?.session?.header?.cwd;
+        }
+    };
+    const pc = config.patrol ?? {};
+    const units = new Map<string, Unit>();
+    const unitList = () => [...units.values()];
+    const unitOf = (sessionId: string | undefined): Unit | undefined => {
+        if (!sessionId)
+            return undefined;
+        for (const u of units.values())
+            if (u.core.roleOf(sessionId))
+                return u.key === LEGACY && !legacyLive ? undefined : u;
+        return undefined;
+    };
+    const archiveMarker = path.join(stateDir, 'legacy-archived');
+    const liveUnits = () => unitList().filter(u => !(u.key === LEGACY && !legacyLive));
+    const activeTasksOf = (u: Unit, sid: string) => u.store.listTasks().filter(t => t.owner === sid && !TERMINAL_TASK_STATES.has(t.state)).map(t => t.id);
+    const protectedPaths = () => [stateDir, ...unitList().filter(u => u.project).map(u => projectDotDir(u.project!.root))];
+    const allowPaths = () => unitList().filter(u => u.project).map(u => path.join(projectDotDir(u.project!.root), 'out'));
+    const legacyStore = new Store(path.join(stateDir, 'master.db'));
+    const legacyMode: LegacyMode = resolveLegacyMode({ config: config.legacy, marker: fs.existsSync(archiveMarker), legacySessions: legacyStore.listSessions().length });
+    const legacyArchived = legacyMode === 'archived';
+    const legacyLive = legacyMode === 'active';
+    const legacyDocs = path.join(stateDir, 'docs');
+    const legacyMem = new MemoryLayer({ dbFile: path.join(stateDir, 'memory.db'), docsRoot: legacyDocs, clock: systemClock });
+    try {
+        if (!fs.existsSync(path.join(legacyDocs, '.git')))
+            execFileSync('git', ['init', '-q', legacyDocs], { stdio: 'ignore' });
+    }
+    catch { }
+    const heavy = new HeavyQueue(legacyStore, systemClock, {
+        logDir: path.join(stateDir, 'heavy'),
+        ...(config.fakeFreeGb !== undefined ? { freeGb: () => config.fakeFreeGb! } : {}),
+        ...(config.heavySkipAhead === false ? { skipAhead: false } : {}),
+        guard: (command, cwd, session) => {
+            const u = unitOf(session);
+            const role = session && u ? u.core.roleOf(session) : undefined;
+            const noGit = !!(u?.project && role === 'exec' && session && !u.store.getMeta(`worktree:${session}`));
+            return guardDecision({ name: process.platform === 'win32' ? 'pwsh' : 'bash', args: { command }, cwd, role }, { protectedPaths: protectedPaths(), allowPaths: allowPaths(), env, noGit, secretPaths, credentialPaths, context: 'heavy' });
+        },
+        onDone: job => {
+            try {
+                (unitOf(job.session) ?? units.get(LEGACY)!).core.systemNotify({ key: `heavy:${job.id}:${job.state}`, to: job.session, label: '重活结束', text: job.state === 'cancelled' ? `heavy_run #${job.id}「${job.label}」已取消（${(job as any).cancelled_by ?? '未知'} 取消的），没有跑。` : `heavy_run #${job.id}「${job.label}」${job.state === 'done' ? '跑完了' : '失败了'}（${job.start_error ? `启动失败：${job.start_error}` : `exit=${job.exit_code ?? '中断'}`}）。日志：${job.log}${LOG_READ_HINT}` });
+            }
+            catch (e) {
+                warn('heavy notify: %s', String(e));
+            }
+        },
+    });
+    const waiting = new WaitingTracker(systemClock);
+    const masterNow = new MasterNowTracker();
+    const hostToolInFlight = new Map<string, number>();
+    const hostIdleWaiters: Array<() => void> = [];
+    const wakeHostIdle = () => { for (const w of hostIdleWaiters.splice(0))
+        w(); };
+    const waitHostIdle = (sessionId: string) => new Promise<void>(resolve => {
+        const idle = () => {
+            const cnt = hostToolInFlight.get(sessionId) ?? 0;
+            if (cnt > 0)
+                return false;
+            const agent = ctx.agents?.get?.(sessionId);
+            if (agent && agent.status === 'running')
+                return false;
+            return true;
+        };
+        if (idle()) {
+            resolve();
+            return;
+        }
+        const check = () => { if (idle())
+            resolve();
+        else
+            hostIdleWaiters.push(check); };
+        hostIdleWaiters.push(check);
+    });
+    const handoverDenyText = (reason?: string) => reason === 'retired-master' ? '旧总管已退任只读：不能再调用任何工具；历史记录与看板仍可在界面只读查看，移交由新任总管继续。'
+        : reason === 'successor-readonly' ? '你还不是活动总管：候选会话只读，先核对交接包并调用 dlp_handover_ack，等用户在 Web 看板确认。'
+            : reason === 'master-draining-readonly' ? '交接 drain 中：当前总管只读，等投递放完并提交（或用户取消）后再操作。' : '交接相位不允许这个工具。';
+    function makeUnit(key: string, store: Store, mem: MemoryLayer, backupDir: string, project?: ProjectRow): Unit {
+        const delivery = new Delivery(store, ports, systemClock, deliveryOpts);
+        const u = { key, project, store, mem, delivery, backupDir, pushed: new Map<string, Set<string>>(), filePush: new FilePushGate(file => mem.relatedForFiles([file])) } as Unit;
+        u.core = new Core(store, delivery, ports, systemClock, { idleGraceMs: config.idleGraceMs ?? 120000, mem, heavy, directToMember: config.directToMember !== false,
+            roadmapIdleDelayMs: config.roadmapIdleDelayMs,
+            ...(project ? { masterId: project.master, memberPrefix: memberPrefixOf(project), projectRoot: project.root, projectId: project.id, masterEpoch: project.master_epoch, handoverDrainMs: config.handoverDrainMs, memberPreset: config.projectMemberPreset ?? 'workspace-write', masterPreset: masterPresetOf(config),
+                onWaitHostDrain: () => waitHostIdle(u.core.masterId),
+                onAuthority: (master: string, epoch: number) => {
+                    project.master = master;
+                    project.master_epoch = epoch;
+                    try {
+                        registry.setAuthority(project.id, master, epoch);
+                    }
+                    catch (e) {
+                        warn('authority mirror %s: %s', project.id, String(e));
+                    }
+                    try {
+                        masterNow.clear();
+                    }
+                    catch { }
+                    try {
+                        redecorateAll();
+                    }
+                    catch (e) {
+                        warn('authority redecorate %s: %s', project.id, String(e));
+                    }
+                    try {
+                        u.core.renderBoard();
+                    }
+                    catch { }
+                },
+                onReconcileRuntime: async () => { try {
+                    redecorateAll();
+                }
+                catch { } },
+                onReconcileSchedules: async () => { await reconcileSchedules(u); },
+                onRefreshBoard: async () => { try {
+                    u.core.renderBoard();
+                }
+                catch { } },
+            } : {}),
+            patrol: async () => ({ findings: u.patrol.findings(), wakeStats: u.core.wakeStats() }), tag: (caller, a) => u.attrib.tag(caller, a),
+            doctor: () => ({ problems: doctor(store, mem, { now: systemClock(), backupDir }) }),
+            ...(project ? { pause: (caller: string, reason: string) => pauseUnit(u, caller, reason) } : {}) });
+        u.attrib = new Attribution(store, u.core, systemClock);
+        const mine = () => waiting.list().filter(w => { const o = unitOf(w.session); return project ? o === u : (!o || o === u); });
+        u.patrol = new Patrol(store, u.core, mem, systemClock, { stallMs: pc.stallMs ?? 2 * 3600000, longRunMs: pc.longRunMs ?? 3600000, backupDir, waiting: mine, waitMs: pc.waitMs, reviewStallMs: pc.reviewStallMs ?? 45 * 60000,
+            heavy: () => ({ jobs: heavy.jobs(), free: heavy.memory().free_gb }), heavyStuckMs: pc.heavyStuckMs });
+        u.panel = new PanelService(store, u.core, u.attrib, ports, systemClock, id => u.patrol.livenessFor(id));
+        store.addEvent({ at: bjtIso(systemClock()), type: 'plugin/start', data: { pid: process.pid, stateDir, unit: key, pending: store.deliveriesByState('pending').length } });
+        ctx.effect(() => () => { try {
+            u.core.dispose();
+        }
+        catch { } ; try {
+            mem.close();
+        }
+        catch { } ; try {
+            store.close();
+        }
+        catch { } });
+        if (project) {
+            project.master = u.core.masterId;
+            project.master_epoch = u.core.authority().epoch ?? project.master_epoch;
+            try {
+                registry.setAuthority(project.id, project.master, project.master_epoch ?? 1);
+            }
+            catch { }
+        }
+        units.set(key, u);
+        return u;
+    }
+    const legacy = makeUnit(LEGACY, legacyStore, legacyMem, path.join(stateDir, 'backups'));
+    if (lock.takeover) {
+        const { owner, reason } = lock.takeover;
+        warn('接管了陈旧的状态目录锁（%s）：原 pid %s，写于 %s', takeoverReasonText(reason), owner.pid, owner.at ?? '未知');
+        legacyStore.addEvent({ at: bjtIso(systemClock()), type: 'state/lock-takeover', data: { reason, owner } });
+    }
+    const registry = new ProjectRegistry(path.join(stateDir, 'projects.db'), systemClock);
+    ctx.effect(() => () => { try {
+        registry.db.close();
+    }
+    catch { } });
+    function openUnit(p: ProjectRow): Unit {
+        const had = units.get(p.id);
+        if (had)
+            return had;
+        const paths = projectPaths(stateDir, p);
+        const store = new Store(paths.dbFile, { projectId: p.id });
+        const mem = new MemoryLayer({ dbFile: paths.memoryDb, docsRoot: paths.docsRoot, clock: systemClock });
+        return makeUnit(p.id, store, mem, path.join(paths.runtimeDir, 'backups'), p);
+    }
+    if (config.projects !== false)
+        for (const p of registry.list()) {
+            try {
+                openUnit(p);
+            }
+            catch (e) {
+                warn('打开项目 %s 失败：%s', p.id, String(e));
+            }
+        }
+    const decorated = new Map<object, Array<() => void>>();
+    const decoratedRole = new Map<object, string>();
+    let disposed = false;
+    const toolDef = (u: Unit, spec: ToolSpec, caller: string) => ({
+        name: spec.name, description: spec.description, parameters: spec.parameters,
+        output: { schema: { type: 'object', additionalProperties: true }, render: (_a: unknown, v: unknown) => [{ type: 'text', text: JSON.stringify(v) }] },
+        execute: async (args: unknown) => {
+            const curRole = u.core.roleOf(caller);
+            const hg = u.core.hostToolGuard(caller, spec.name);
+            if (!hg.allow)
+                throw new Error(hg.reason === 'retired-master' ? '旧总管已退任只读' : hg.reason === 'successor-readonly' ? '候选会话只读：先核包并 dlp_handover_ack' : '交接相位不允许这个工具');
+            const lease = curRole === 'master' && spec.name !== 'dlp_handover_status' && !HANDOVER_READ_TOOLS.has(spec.name) ? u.core.acquireMasterLease(caller) : undefined;
+            try {
+                const out = await spec.run(args, caller);
+                if (spec.name.startsWith('dlp_'))
+                    u.core.renderBoard();
+                try {
+                    u.attrib.onTool(caller, spec.name, args);
+                }
+                catch (e) {
+                    warn('attrib tool: %s', String(e));
+                }
+                try {
+                    await u.core.onToolMaybeCheckBudget(caller);
+                }
+                catch (e) {
+                    warn('budget check: %s', String(e));
+                }
+                return toolOutput(out);
+            }
+            catch (e) {
+                if (e instanceof ToolInputError)
+                    throw new Error(e.message);
+                throw e;
+            }
+            finally {
+                try {
+                    lease?.();
+                }
+                catch { }
+            }
+        },
+    });
+    const decorate = (agent: any) => {
+        if (!agent || disposed || decorated.has(agent))
+            return;
+        const u = unitOf(agent.id);
+        const role = u?.core.roleOf(agent.id);
+        if (!u || !role)
+            return;
+        const disposers: Array<() => void> = [];
+        decorated.set(agent, disposers);
+        decoratedRole.set(agent, role);
+        try {
+            for (const spec of u.core.toolsFor(agent.id))
+                disposers.push(agent.ctx.tools.register(toolDef(u, spec, agent.id)));
+        }
+        catch (e) {
+            undecorate(agent);
+            throw e;
+        }
+        try {
+            if (typeof agent.ctx?.tools?.guard === 'function') {
+                disposers.push(agent.ctx.tools.guard((exec: any) => {
+                    const sid: string | undefined = exec?.agent?.id ?? agent.id;
+                    if (!sid)
+                        return undefined;
+                    const cur = unitOf(sid);
+                    if (!cur)
+                        return undefined;
+                    const hg = cur.core.hostToolGuard(sid, typeof exec?.name === 'string' ? exec.name : '');
+                    if (hg.allow)
+                        return undefined;
+                    try {
+                        cur.store.addEvent({ at: bjtIso(systemClock()), session: sid, type: 'handover/tool-deny', data: { tool: exec?.name, reason: hg.reason ?? 'denied', phase: 'dispatch-guard' } });
+                    }
+                    catch { }
+                    return handoverDenyText(hg.reason);
+                }));
+            }
+        }
+        catch (e) {
+            warn('交接根守卫注册失败（%s）：%s', agent.id, String(e));
+        }
+        let lastGood = '';
+        let lastErr = '';
+        try {
+            disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-master-dicklup-role', order: 9000, interpolate: false, text: () => {
+                    try {
+                        const row = u.store.getSession(agent.id);
+                        lastGood = [rolePrompt(role, agent.id, u.mem.docs.abs(u.core.handbookFile(agent.id, row?.handbook)), u.core.masterId, u.project ? { root: u.project.root, worktree: u.store.getMeta(`worktree:${agent.id}`), paused: role === 'master' ? pausedView(u) : undefined } : undefined), u.mem.residentSummary(), u.core.aliasTable()].filter(Boolean).join('\n\n');
+                        lastErr = '';
+                        return lastGood;
+                    }
+                    catch (e) {
+                        const why = String((e as Error)?.message ?? e);
+                        if (why !== lastErr) {
+                            warn('角色守则生成失败（%s）：%s', agent.id, why);
+                            lastErr = why;
+                        }
+                        if (lastGood)
+                            return `${lastGood}\n\n（dsh-master-dicklup：本轮读取插件状态失败（${why}），以上守则可能已过期。）`;
+                        return `# 你是${role === 'master' ? '总管' : role === 'successor' ? '总管交接候选（只读）' : role === 'retired' ? '已退任总管（只读）' : '成员'}（会话 ${agent.id}）\n\ndsh-master-dicklup 插件这一轮读不到自己的状态（${why}）。这一轮不要派活、不要改任务状态；先告诉用户插件出错了，建议重启 DSH。`;
+                    }
+                } }));
+        }
+        catch (e) {
+            warn('systemPrompt.section 失败：%s', String(e));
+        }
+        if (role === 'exec') {
+            try {
+                disposers.push(agent.ctx.tools.restrict({ deny: EXEC_DENY }));
+            }
+            catch (e) {
+                warn('restrict 失败：%s', String(e));
+            }
+        }
+        log('decorated %s as %s（%s）', agent.id, role, u.key);
+    };
+    const decorateLive = (id?: string) => { if (disposed)
+        return; for (const a of ctx.agents.list?.() ?? [])
+        if (!id || a.id === id) {
+            try {
+                decorate(a);
+            }
+            catch (e) {
+                warn('装饰 %s 失败：%s', a.id, String(e));
+            }
+        } };
+    function redecorateAll(): void {
+        if (disposed)
+            return;
+        for (const a of ctx.agents.list?.() ?? []) {
+            const u = unitOf(a.id);
+            if (u && decoratedRole.get(a) === u.core.roleOf(a.id))
+                continue;
+            undecorate(a);
+            try {
+                decorate(a);
+            }
+            catch (e) {
+                warn('重挂 %s 失败：%s', a?.id, String(e));
+            }
+        }
+    }
+    ctx.on('agent/created', ({ agent }: any) => { try {
+        decorate(agent);
+    }
+    catch (e) {
+        warn('装饰 %s 失败：%s', agent?.id, String(e));
+    } return undefined; });
+    const undecorate = (agent: object) => { for (const d of decorated.get(agent) ?? []) {
+        try {
+            d();
+        }
+        catch { }
+    } decorated.delete(agent); decoratedRole.delete(agent); };
+    ctx.on('agent/disposed', ({ agent }: any) => undecorate(agent));
+    ctx.effect(() => () => { for (const agent of [...decorated.keys()])
+        undecorate(agent); });
+    ctx.on('agent/status', ({ agent, status }: any) => {
+        if (status !== 'running' && status !== 'idle')
+            return;
+        const u = unitOf(agent.id);
+        u?.core.onStatus(agent.id, status);
+        if (status === 'idle')
+            wakeHostIdle();
+    });
+    ctx.on('session/event', (session: any, event: any) => {
+        try {
+            if (typeof session?.id === 'string' && typeof event?.type === 'string')
+                unitOf(session.id)?.core.onSessionEvent(session.id, event.type, systemClock());
+            if (event?.type === 'user/message' && event.data?.source?.kind === 'user')
+                unitOf(session.id)?.core.onUserMessage(session.id, String(event.data.id), textOf(event.data));
+            else if (typeof event?.type === 'string' && event.type.startsWith('compaction/') && event.type.endsWith('end'))
+                unitOf(session.id)?.core.onCompaction(session.id, String(event.seq ?? event.time ?? Date.now()));
+            else if (event?.type === 'approval/decided' && event.data?.id)
+                waiting.settle(session.id, String(event.data.id));
+            else if (event?.type === 'tool/result') {
+                const cid = event.data?.message?.toolCallId;
+                if (cid)
+                    waiting.settle(session.id, String(cid));
+            }
+            else if (event?.type === 'turn/end')
+                for (const w of waiting.list())
+                    if (w.session === session.id && w.backfilled)
+                        waiting.end(w.key);
+        }
+        catch (e) {
+            warn('session/event: %s', String(e));
+        }
+    });
+    const tellLoose = (sessionId: string, key: string, text: string) => ports.deliver({ to: sessionId, messageId: `${SOURCE_KIND}:${key}`, mode: 'followup', summary: '开张', text: `[dsh-master-dicklup 消息 · 开张]\n${text}` }).catch(e => warn('tellLoose: %s', String(e)));
+    const openLog: Array<{
+        at: string;
+        session: string;
+        via: string;
+        preset: unknown;
+        cwd: unknown;
+        result: unknown;
+    }> = [];
+    async function onSessionCreated(session: any, via: 'created' | 'preset-selected' = 'created'): Promise<unknown> {
+        const rec = { at: bjtIso(systemClock()), session: String(session?.id ?? ''), via, preset: session?.header?.agentPreset ?? null, cwd: session?.header?.cwd ?? null, result: null as unknown };
+        openLog.push(rec);
+        if (openLog.length > 50)
+            openLog.shift();
+        try {
+            rec.result = await openOrRecord(session, via);
+        }
+        catch (e) {
+            rec.result = { error: String((e as Error)?.message ?? e) };
+            throw e;
+        }
+        return rec.result;
+    }
+    async function openOrRecord(session: any, via: string): Promise<unknown> {
+        const id = String(session?.id ?? '');
+        const preset = session?.header?.agentPreset;
+        const cwd = session?.header?.cwd;
+        if (!id || !cwd || unitList().some(u => u.core.roleOf(id)))
+            return { skipped: 'roster' };
+        if (preset !== MASTER_PRESET) {
+            const p = registry.find(cwd);
+            const u = p ? units.get(p.id) : undefined;
+            if (u)
+                u.store.addEvent({ at: bjtIso(systemClock()), session: id, type: 'session/unenrolled', data: { cwd, preset, via } });
+            if (preset === PRESET_IDS.exec)
+                void tellLoose(id, `exec-preset:${id}`, `这个会话选了「迪乐普执行会话」预设，但成员只能由总管用 dlp_spawn 建（ID 是 <项目>.<名字>），自己选预设不会加入团队，也拿不到回报工具。${u ? `它现在是项目 ${u.key} 里的未入编会话：要它干活，请到总管会话里让总管建成员。` : '这个目录还没有开张成项目。'}`);
+            return { skipped: 'not-master-preset', unenrolledIn: u?.key };
+        }
+        const root = findProjectRoot(cwd);
+        const had = registry.byRoot(root);
+        if (had && had.master !== id) {
+            const u = units.get(had.id);
+            const offer = u?.store.activeOffer(had.id);
+            if (u && offer && offer.state === 'prepared' && !offer.successor_session && offer.from_session === u.core.authority().master && Date.parse(offer.expires_at) > systemClock()) {
+                try {
+                    const bound = await u.core.registerSuccessorSession(id, root, session?.header?.title || '总管交接候选（只读）', offer.id);
+                    u.store.addEvent({ at: bjtIso(systemClock()), session: id, type: 'project/successor-bound', data: { project: had.id, offer: bound.id, via } });
+                    decorateLive(id);
+                    log('交接候选 %s 绑定到项目 %s 的邀约 %s（只读）', id, had.id, bound.id);
+                    return { successor: id, project: had.id, offer: bound.id, readonly: true };
+                }
+                catch (e) {
+                    u.store.addEvent({ at: bjtIso(systemClock()), session: id, type: 'project/successor-bind-failed', data: { project: had.id, error: String((e as Error)?.message ?? e), via } });
+                    warn('交接候选绑定失败 %s: %s', id, String((e as Error)?.message ?? e));
+                }
+            }
+            u?.store.addEvent({ at: bjtIso(systemClock()), session: id, type: 'project/second-master', data: { cwd, existing: had.master } });
+            void tellLoose(id, `second-master:${id}`, `这个目录属于项目 ${had.id}（项目根 ${had.root}），它已经有总管 ${u?.core.authority().master ?? had.master}。这个会话**不会**被当成总管：要派活、看看板请到总管会话里；要加成员，请总管用 dlp_spawn。`);
+            return { refused: 'second-master', project: had.id };
+        }
+        const owner = claimOwner(root, stateDir);
+        if (owner) {
+            legacy.store.addEvent({ at: bjtIso(systemClock()), session: id, type: 'project/owned-elsewhere', data: { root, owner } });
+            void tellLoose(id, `owned:${id}`, `项目根 ${root} 正被另一个 dsh-master-dicklup 实例（状态目录 ${owner.stateDir}）管着，这里不开张，免得两边一起写任务书。`);
+            return { refused: 'owned-elsewhere', owner };
+        }
+        const p = registry.ensure(root, id);
+        const excluded = gitExclude(root);
+        try {
+            fs.mkdirSync(path.join(projectDotDir(root), 'out'), { recursive: true });
+        }
+        catch { }
+        const u = openUnit(p);
+        await u.core.ensureMaster(root);
+        u.store.addEvent({ at: bjtIso(systemClock()), session: id, type: 'project/opened', data: { project: p.id, root, excluded: excluded ?? null } });
+        decorateLive(id);
+        await ensureSchedule(u).catch(e => warn('schedule %s: %s', p.id, String(e)));
+        const allowed = await u.core.port.allowedModels().catch(() => undefined);
+        const modelLine = !allowed ? '' : allowed.models.length
+            ? `能给成员挑的模型（${allowed.source === 'config' ? '插件配置 memberModels.allowed' : `DSH ${HOST_MODEL_SELECTION_PATH}`}）：${allowed.models.map(m => `${m.name ?? m.model}（${m.provider}/${m.model}）${m.note ? `：${m.note}` : ''}`).join('；')}。`
+            : NO_ALLOWED_MODELS;
+        u.core.systemNotify({ key: `opened:${p.id}`, to: id, mode: 'followup', label: '开张',
+            text: `这个工作区已开张为项目 ${p.id}（项目根 ${root}）。你是这个项目的总管：成员用 dlp_spawn 建（ID 是 ${memberPrefixOf(p)}<名字>，工作目录固定是项目根）；任务书 / devlog / 手册在 ${path.join(projectDotDir(root), 'docs')}/（本机，${excluded ? '已写进 .git/info/exclude，不进 git' : '不在 git 仓库里'}）。${modelLine}\n这一轮只向用户报到（两三句：项目已开张、你能做什么、等他派活），不要自己建成员、不要动手做事，目录里已有的文件也先别处理，等用户说要做什么。` });
+        log('开张 %s（%s，总管 %s）', p.id, root, id);
+        return { opened: p.id, root, master: id };
+    }
+    if (config.projects !== false)
+        ctx.on('session/created', (session: any) => { void onSessionCreated(session).catch(e => warn('开张失败：%s', String(e?.stack ?? e))); });
+    if (config.projects !== false)
+        ctx.on('agent-preset/selected', (sessionId: string, preset: string) => {
+            void (async () => {
+                const r: any = await ctx.sessionController.resolveAgent(String(sessionId));
+                const s = 'error' in r ? undefined : r.agent?.session;
+                const cwd = s?.header?.cwd ?? await hostCwd(String(sessionId));
+                await onSessionCreated({ id: String(sessionId), header: { ...(s?.header ?? {}), cwd, agentPreset: preset } }, 'preset-selected');
+            })().catch(e => warn('开张失败：%s', String(e?.stack ?? e)));
+        });
+    ctx.on('approval/request', (req: any, next: () => Promise<any>) => track(waiting, req?.agent?.id, 'approval', req?.toolName, next, req?.callId ? { callId: String(req.callId) } : {}), { prepend: true });
+    ctx.on('approval/request', async (req: any, next: () => Promise<any>) => {
+        const sid: string | undefined = req?.agent?.id;
+        const tool = typeof req?.toolName === 'string' ? req.toolName : '';
+        const deny = (phase: string, reason: string) => {
+            if (sid) {
+                try {
+                    const u = unitOf(sid);
+                    if (u)
+                        u.store.addEvent({ at: bjtIso(systemClock()), session: sid, type: 'handover/tool-deny', data: { tool, reason, phase } });
+                }
+                catch { }
+            }
+            return 'rejected';
+        };
+        if (sid) {
+            const u = unitOf(sid);
+            if (u) {
+                const hg = u.core.hostToolGuard(sid, tool);
+                if (!hg.allow)
+                    return deny('approval-request-guard', hg.reason ?? 'denied');
+            }
+        }
+        const res = await next();
+        if (res === 'allowed-once' && sid) {
+            const u = unitOf(sid);
+            if (u) {
+                const hg = u.core.hostToolGuard(sid, tool);
+                if (!hg.allow)
+                    return deny('approval-guard', hg.reason ?? 'denied');
+            }
+        }
+        return res;
+    }, { prepend: true });
+    ctx.on('user-questions/request', (req: any, next: () => Promise<any>) => track(waiting, req?.agent?.id, 'question', req?.questions?.[0]?.question, next, req?.wait?.callId ? { ref: String(req.wait.callId), callId: String(req.wait.callId) } : {}), { prepend: true });
+    const rescanWaiting = async () => {
+        const list: any = await (ctx as any).sessionController.list({}, AbortSignal.timeout(15000));
+        const items: any[] = list?.items ?? [];
+        let checked = 0, added = 0, skipped = 0;
+        for (const it of items) {
+            const pend = (it.running ? await ports.pendingWaits(String(it.sessionId)).catch(() => []) : []);
+            if (!it.running) {
+                skipped++;
+                continue;
+            }
+            checked++;
+            for (const x of pend) {
+                waiting.start(String(it.sessionId), x.kind, x.label, { since: x.since || systemClock(), ref: x.ref, callId: x.callId, backfilled: true });
+                added++;
+            }
+        }
+        legacy.store.addEvent({ at: bjtIso(systemClock()), type: 'waiting/rescan', data: { sessions: items.length, running: checked, notRunning: skipped, added } });
+        return { sessions: items.length, running: checked, notRunning: skipped, added };
+    };
+    const rescanTimer = setTimeout(() => { rescanWaiting().catch(e => warn('waiting rescan: %s', String(e))); }, pc.rescanMs ?? 3000);
+    rescanTimer.unref?.();
+    const fresh = (u: Unit, sid: string, slugs: string[]) => { const s = u.pushed.get(sid) ?? new Set<string>(); u.pushed.set(sid, s); return slugs.filter(x => !s.has(x)); };
+    const markPushed = (u: Unit, sid: string, slugs: string[]) => { const s = u.pushed.get(sid) ?? new Set<string>(); u.pushed.set(sid, s); for (const x of slugs)
+        s.add(x); };
+    let pushSeq = 0;
+    ctx.on('tools/pre-execute', async (exec: any, next: () => Promise<unknown>) => {
+        const callerId: string | undefined = exec?.agent?.id;
+        const u = unitOf(callerId);
+        const role = callerId && u ? u.core.roleOf(callerId) : undefined;
+        if (callerId && u) {
+            const hg = u.core.hostToolGuard(callerId, typeof exec?.name === 'string' ? exec.name : '');
+            if (!hg.allow) {
+                try {
+                    u.store.addEvent({ at: bjtIso(systemClock()), session: callerId, type: 'handover/tool-deny', data: { tool: exec?.name, reason: hg.reason ?? 'denied' } });
+                }
+                catch { }
+                return { kind: 'deny', reason: hg.reason === 'retired-master' ? '旧总管已退任只读，只有交接状态/审计可读；移交由新任总管继续。' : hg.reason === 'successor-readonly' ? '你还不是活动总管：候选会话只读，先核对交接包并调用 dlp_handover_ack，等用户在 Web 看板确认。' : hg.reason === 'master-draining-readonly' ? '交接 drain 中：当前总管只读，等投递放完并提交（或用户取消）后再操作。' : '交接相位不允许这个工具。' };
+            }
+        }
+        if (role === 'exec' && callerId && u) {
+            try {
+                u.core.onExecToolStart(callerId, typeof exec?.name === 'string' ? exec.name : undefined);
+            }
+            catch (e) {
+                warn('live tool-start: %s', String(e));
+            }
+        }
+        if (role === 'master' && callerId)
+            masterNow.record(callerId, exec?.name, exec?.arguments, systemClock());
+        if (role === 'master' && callerId) {
+            try {
+                unitOf(callerId)?.core.noteToolCall(callerId, exec?.name);
+            }
+            catch { }
+        }
+        const cwd = exec?.agent ? cwdOf(exec.agent) : undefined;
+        const call = { name: exec?.name, args: exec?.arguments, role, cwd };
+        const runCwd = effectiveCwd(call, env);
+        const cmdWrites = (cmd: unknown): string[] => typeof cmd !== 'string' ? [] : exec?.name === 'bash' ? bashWriteTargets(cmd, runCwd, env) : exec?.name === 'pwsh' ? pwshWriteTargets(cmd, runCwd, env, path) : [];
+        const noGit = !!(u?.project && role === 'exec' && callerId && !u.store.getMeta(`worktree:${callerId}`));
+        const reason = guardDecision(call, { protectedPaths: protectedPaths(), allowPaths: allowPaths(), env, noGit, secretPaths, credentialPaths });
+        if (reason) {
+            ;
+            (u ?? legacy).store.addEvent({ at: bjtIso(systemClock()), session: callerId ?? null, type: 'guard/deny', data: { tool: exec?.name, reason } });
+            for (const t of u && callerId && reason.includes('不提交') ? activeTasksOf(u, callerId) : [])
+                u!.store.addEvent({ at: bjtIso(systemClock()), task: t, session: callerId!, type: 'guard/git-deny', data: { command: String(exec?.arguments?.command ?? '').slice(0, 200) } });
+            return { kind: 'deny', reason };
+        }
+        if (u?.project && role === 'exec' && callerId) {
+            const ft = fileToolTarget(call, env.HOME);
+            const cmd = exec?.arguments?.command;
+            const writes = ft ? [ft] : cmdWrites(cmd);
+            for (const target of writes) {
+                const hit = u.core.claimHitFor(callerId, target);
+                if (!hit)
+                    continue;
+                const why = denyText(target, hit, u.project.root);
+                const at = bjtIso(systemClock());
+                for (const t of new Set([hit.claim.task, ...activeTasksOf(u, callerId)]))
+                    u.store.addEvent({ at, task: t, session: callerId, type: 'claims/deny', data: { tool: exec?.name, file: relPath(u.project.root, target), claimTask: hit.claim.task, claimOwner: hit.claim.owner, claimPath: relPath(u.project.root, hit.path) } });
+                return { kind: 'deny', reason: why };
+            }
+        }
+        if (u && role && callerId && config.autoRecall?.byFile !== false) {
+            const target = fileToolTarget(call, env.HOME);
+            const cmd = exec?.arguments?.command;
+            const targets = target ? [target] : cmdWrites(cmd);
+            const push = targets.length ? u.filePush.decide(callerId, targets) : undefined;
+            if (push) {
+                u.store.addEvent({ at: bjtIso(systemClock()), session: callerId, type: 'recall/push-file', data: { targets: push.files, slugs: push.priors.map(p => p.slug) } });
+                return { kind: 'deny', reason: `${PUSH_FILE}\n你要改的 ${push.files.join('、')} 以前碰过。先看下面的前情（过去的决策 / 坑），确认不会重蹈覆辙后，原样再调用一次即可执行（同一批前情对同一个文件不会再拦第二次）：\n${u.mem.formatPriors(push.priors)}\n写 devlog 时把相关条目放进 related。` };
+            }
+        }
+        return next();
+    });
+    ctx.on('tools/execute', async (exec: any, next: () => Promise<any>) => {
+        const sid: string | undefined = exec?.agent?.id;
+        if (sid)
+            hostToolInFlight.set(sid, (hostToolInFlight.get(sid) ?? 0) + 1);
+        try {
+            return await next();
+        }
+        finally {
+            if (sid) {
+                const n = (hostToolInFlight.get(sid) ?? 1) - 1;
+                if (n > 0)
+                    hostToolInFlight.set(sid, n);
+                else
+                    hostToolInFlight.delete(sid);
+                wakeHostIdle();
+            }
+        }
+    });
+    ctx.on('tools/post-execute', async (exec: any, result: any, next: () => Promise<any>) => {
+        const decision = await next();
+        try {
+            {
+                const cid: string | undefined = exec?.agent?.id;
+                void cid;
+            }
+            if (!result?.isError || !['write', 'edit'].includes(exec?.name))
+                return decision;
+            const callerId: string | undefined = exec?.agent?.id;
+            const u = unitOf(callerId);
+            if (!u?.project || !callerId)
+                return decision;
+            const content = decision?.content ?? result.content ?? [];
+            const text = (Array.isArray(content) ? content : []).map((c: any) => typeof c?.text === 'string' ? c.text : '').join('\n') + ' ' + String(result?.error?.message ?? '');
+            const kind = fsConflict(text);
+            if (!kind)
+                return decision;
+            const file = fileToolTarget({ name: exec.name, args: exec.arguments, cwd: cwdOf(exec.agent) }, env.HOME);
+            const at = bjtIso(systemClock());
+            for (const t of activeTasksOf(u, callerId))
+                u.store.addEvent({ at, task: t, session: callerId, type: 'fs/conflict', data: { kind, tool: exec.name, file: file ? relPath(u.project.root, file) : null } });
+            return { ...decision, kind: decision?.kind ?? 'accept', content: [...(Array.isArray(content) ? content : []), { type: 'text', text: CONFLICT_HINT[kind] }] };
+        }
+        catch (e) {
+            warn('post-execute: %s', String(e));
+            return decision;
+        }
+    });
+    const archivedNotice = (id: string, decision: any) => {
+        const msgs: any[] = decision.messages ?? [];
+        if (!msgs.some(m => m?.role === 'user' && m?.source?.kind === 'user'))
+            return decision;
+        const key = `archived-notice:${id}`;
+        if (legacy.store.getMeta(key))
+            return decision;
+        const at = bjtIso(systemClock());
+        legacy.store.setMeta(key, at);
+        const role = legacy.core.roleOf(id);
+        const projects = registry.list();
+        legacy.store.addEvent({ at, session: id, type: 'legacy/notice', data: { role, projects: projects.map(p => p.id) } });
+        const since = legacy.store.getMeta('archived_at') ?? '部署 G6-5 时';
+        const list = projects.length ? projects.map(p => `- 项目 ${p.id}（根目录 ${p.root}）：总管是会话 ${p.master}`).join('\n') : '- 现在还没有开张的项目。';
+        const text = `[dsh-master-dicklup 消息 · 旧单元已存档]
+这个会话属于 dsh-master-dicklup 的旧单元（旧的全局${role === 'master' ? '总管' : '执行会话'}）。旧单元已在 ${since} 存档（只读），以后只用「每个项目一个总管」：
+- 你现在${role === 'master' ? '不是总管' : '不是任何总管的成员'}，没有 dlp_* 工具，插件也不再给你投递、提醒、定时巡检。这不是故障，重启实例也不会恢复，不要建议重启，也不要去翻插件源码或想办法绕过守卫。
+- 现在的项目和总管：
+${list}
+- 请把这件事直接告诉用户：要派活，到对应项目的总管会话里说；某个目录还没有总管，就在那个工作区新建会话、在模式菜单里选「迪乐普总管」，选好就开张（不用先发消息）。这个旧会话留着可以翻历史。`;
+        const msg = deepFreeze(structuredClone({ id: `${SOURCE_KIND}:archived-notice:${id}`, role: 'user', content: [{ type: 'text', text }],
+            source: { kind: SOURCE_KIND, form: 'notice', summary: '旧单元已存档' } }));
+        return { ...decision, messages: [...msgs, msg] };
+    };
+    ctx.on('agent/pre-step', async (payload: any, next: () => Promise<any>) => {
+        let decision = await next();
+        try {
+            const agent = payload?.agent;
+            const u = unitOf(agent?.id);
+            if (!u && agent && decision?.kind === 'enter' && legacyArchived && legacy.core.roleOf(agent.id))
+                return archivedNotice(agent.id, decision);
+            if (decision?.kind !== 'enter' || !agent || !u)
+                return decision;
+            let msgs: any[] = decision.messages ?? [];
+            if (agent.id === u.core.masterId && msgs.some(m => isSafetyNetDelivery({ kind: m?.source?.kind, text: textOf(m) }))) {
+                if (pausedInfo(u.store) && scheduleStep(msgs.map(m => ({ kind: m?.source?.kind, form: m?.source?.form, text: textOf(m) })), 0) === 'skip') {
+                    u.store.addEvent({ at: bjtIso(systemClock()), session: u.core.masterId, type: 'patrol/schedule-paused', data: { messages: msgs.length } });
+                    return { kind: 'reject' };
+                }
+                {
+                    const wv = u.core.workVerdict();
+                    if (!wv.work) {
+                        const paused = wv.reasons.includes('user-paused');
+                        u.store.addEvent({ at: bjtIso(systemClock()), session: u.core.masterId, type: paused ? 'patrol/schedule-paused' : 'patrol/schedule-idle', data: { messages: msgs.length, reasons: wv.reasons } });
+                        return { kind: 'reject' };
+                    }
+                }
+                const unseen = u.patrol.unseenForSchedule();
+                if (scheduleStep(msgs.map(m => ({ kind: m?.source?.kind, form: m?.source?.form, text: textOf(m) })), unseen.count) === 'skip') {
+                    u.store.addEvent({ at: bjtIso(systemClock()), session: u.core.masterId, type: 'patrol/schedule-quiet', data: { messages: msgs.length } });
+                    return { kind: 'reject' };
+                }
+                if (unseen.count) {
+                    u.patrol.markScheduleSeen(unseen.sig, unseen.keys);
+                    u.core.noteWake('schedule', unseen.keys);
+                }
+            }
+            try {
+                const res = u.attrib.processStep(agent.id, Number(payload?.turn), msgs);
+                if (res.changed) {
+                    msgs = res.messages;
+                    decision = { ...decision, messages: msgs };
+                }
+            }
+            catch (e) {
+                warn('pre-step mentions: %s', String(e));
+            }
+            if (config.autoRecall?.byTopic === false)
+                return decision;
+            const text = msgs.filter((m: any) => !(m?.source?.kind === SOURCE_KIND && m?.source?.form === 'notice')).map(textOf).join('\n');
+            const priors = topicPriors(u.mem.relatedForText(text, 5, new Set(u.store.listSessions().map(x => x.id.toLowerCase()))), text).filter(p => fresh(u, agent.id, [p.slug]).length);
+            if (!priors.length)
+                return decision;
+            markPushed(u, agent.id, priors.map(p => p.slug));
+            u.store.addEvent({ at: bjtIso(systemClock()), session: agent.id, type: 'recall/push-topic', data: { slugs: priors.map(p => p.slug), reasons: priors.map(p => p.reason) } });
+            const msg = deepFreeze(structuredClone({ id: `${SOURCE_KIND}:push:${agent.id}:${Date.now()}:${++pushSeq}`, role: 'user',
+                content: [{ type: 'text', text: `${PUSH_TOPIC}\n这一步提到的东西以前碰过（要动它们之前先看；需要更多用 devlog_recall）：\n${u.mem.formatPriors(priors)}` }],
+                source: { kind: SOURCE_KIND, form: 'notice', summary: `相关前情 ${priors.length} 条` } }));
+            return { ...decision, messages: [...decision.messages, msg] };
+        }
+        catch (e) {
+            warn('pre-step push: %s', String(e));
+            return decision;
+        }
+    });
+    const timer = setInterval(() => {
+        for (const u of liveUnits())
+            void u.delivery.pump().catch(e => warn('pump %s: %s', u.key, String(e)));
+        try {
+            heavy.tick();
+        }
+        catch (e) {
+            warn('heavy: %s', String(e));
+        }
+        for (const u of liveUnits()) {
+            try {
+                if (!pausedInfo(u.store))
+                    u.core.fireReminders();
+            }
+            catch (e) {
+                warn('reminders %s: %s', u.key, String(e));
+            }
+        }
+    }, config.pumpIntervalMs ?? 2000);
+    ctx.effect(() => () => clearInterval(timer));
+    const patrolTimer = setInterval(() => {
+        for (const u of liveUnits()) {
+            try {
+                if (pausedInfo(u.store))
+                    u.patrol.backup();
+                else
+                    u.patrol.tick();
+            }
+            catch (e) {
+                warn('patrol %s: %s', u.key, String(e));
+            }
+            try {
+                void u.core.checkBudgets('patrol').catch(e => warn('budget %s: %s', u.key, String(e)));
+            }
+            catch (e) {
+                warn('budget %s: %s', u.key, String(e));
+            }
+            try {
+                u.core.roadmapScheduleTick();
+            }
+            catch (e) {
+                warn('roadmap %s: %s', u.key, String(e));
+            }
+        }
+    }, pc.intervalMs ?? 600000);
+    ctx.effect(() => () => clearInterval(patrolTimer));
+    const firstBackup = setTimeout(() => { for (const u of liveUnits()) {
+        try {
+            u.patrol.backup();
+        }
+        catch (e) {
+            warn('backup %s: %s', u.key, String(e));
+        }
+    } }, pc.firstBackupMs ?? 60000);
+    firstBackup.unref?.();
+    ctx.effect(() => () => clearTimeout(firstBackup));
+    const masterCwd = path.resolve(config.masterCwd ?? path.join(stateDir, 'master-workspace'));
+    const startup = { ready: false };
+    const startedAt = Date.now();
+    let scheduleRef: any;
+    const scheduleService = () => waitService<any>(() => (config.fakeScheduleDelayMs && Date.now() - startedAt < config.fakeScheduleDelayMs) ? undefined : ctx.get?.('schedule'), { timeoutMs: config.fakeScheduleDelayMs ? config.fakeScheduleDelayMs + 30000 : 60000 }).then(x => { if (x)
+        scheduleRef = x; return x; });
+    const profileDir: string | undefined = (() => { try {
+        return ctx.profileContext?.dir ?? ctx.get?.('profileContext')?.dir;
+    }
+    catch {
+        return undefined;
+    } })();
+    const ownName = (() => { try {
+        return String(JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).name || BRAND.pluginId);
+    }
+    catch {
+        return BRAND.pluginId;
+    } })();
+    ctx.effect(() => () => {
+        disposed = true;
+        if (stillSelected(profileDir, ownName, BRAND.pluginId) !== false)
+            return;
+        const sched = scheduleRef;
+        const masters = new Set(unitList().map(u => u.core.masterId));
+        if (!sched)
+            return;
+        log('插件被卸载或关闭：删掉定时保底（%s）', [...masters].join(','));
+        return (async () => {
+            for (const c of await schedEntries(sched)) {
+                if (!c.sessionId || !masters.has(c.sessionId) || !c.title.startsWith('dsh-master-dicklup 定时巡检保底'))
+                    continue;
+                try {
+                    await schedDelete(sched, c);
+                }
+                catch (e) {
+                    warn('卸载时删定时保底 %s：%s', c.id, String(e));
+                }
+            }
+        })().catch(e => warn('卸载时删定时保底：%s', String(e)));
+    });
+    (!legacyLive ? Promise.resolve() : legacy.core.ensureMaster(masterCwd)).then(async () => {
+        for (const u of unitList().filter(x => x.project)) {
+            try {
+                await u.core.ensureMaster(u.project!.root);
+            }
+            catch (e) {
+                warn('项目 %s 的总管：%s', u.key, String(e));
+            }
+        }
+        decorateLive();
+        heavy.recover();
+        let n = 0;
+        for (const u of liveUnits()) {
+            n += u.core.recover();
+            u.core.renderBoard();
+            await ensureSchedule(u).catch(e => warn('schedule %s: %s', u.key, String(e)));
+        }
+        if (legacyArchived)
+            await archiveLegacy().catch(e => warn('旧单元存档：%s', String(e)));
+        startup.ready = true;
+        log('ready: stateDir=%s units=%s recovered=%d legacy=%s', stateDir, unitList().map(u => u.key).join(','), n, legacyMode);
+    }).catch(e => warn('ensureMaster 失败：%s', String(e?.stack ?? e)));
+    async function archiveLegacy(): Promise<void> {
+        const { removed, sched } = await removeSchedule(legacy);
+        const pending = legacy.store.deliveriesByState('pending').length;
+        if (removed.length || !legacy.store.getMeta('archived_at')) {
+            const at = bjtIso(systemClock());
+            if (!legacy.store.getMeta('archived_at'))
+                legacy.store.setMeta('archived_at', at);
+            legacy.store.addEvent({ at, type: 'legacy/archived', data: { scheduleRemoved: removed, pending, marker: fs.existsSync(archiveMarker), scheduleService: !!sched } });
+        }
+    }
+    async function removeSchedule(u: Unit): Promise<{
+        removed: string[];
+        sched: any;
+    }> {
+        const sched = await scheduleService();
+        const removed: string[] = [];
+        if (sched) {
+            for (const c of await schedEntries(sched)) {
+                if (c.sessionId !== u.core.masterId || !c.title.startsWith('dsh-master-dicklup 定时巡检保底'))
+                    continue;
+                if (await schedDelete(sched, c))
+                    removed.push(c.id);
+            }
+        }
+        return { removed, sched };
+    }
+    function pausedView(u: Unit): {
+        at: string;
+        by: string;
+        reason?: string;
+    } | undefined {
+        const p = pausedInfo(u.store);
+        return p ? { at: bjtStamp(Date.parse(p.at)), by: p.by, ...(p.reason ? { reason: p.reason } : {}) } : undefined;
+    }
+    async function pauseUnit(u: Unit, by: string, reason?: string): Promise<Record<string, unknown>> {
+        if (!u.project)
+            throw new PanelError('bad_state', '旧单元不能暂停');
+        const had = pausedInfo(u.store);
+        if (had)
+            return { paused: true, already: true, at: had.at };
+        const at = bjtIso(systemClock());
+        setPaused(u.store, { at, by, ...(reason ? { reason } : {}) });
+        const { removed } = await removeSchedule(u);
+        u.store.addEvent({ at, session: u.core.masterId, type: 'project/paused', data: { by, reason: reason ?? null, scheduleRemoved: removed } });
+        try {
+            u.core.renderBoard();
+        }
+        catch { }
+        log('暂停项目 %s（%s）', u.key, by);
+        return { paused: true, at, scheduleRemoved: removed };
+    }
+    async function resumeUnit(u: Unit, by: string): Promise<Record<string, unknown>> {
+        if (!u.project)
+            throw new PanelError('bad_state', '旧单元不能暂停 / 恢复');
+        const had = pausedInfo(u.store);
+        if (!had)
+            return { resumed: false, notPaused: true };
+        setPaused(u.store, undefined);
+        const at = bjtIso(systemClock());
+        u.store.addEvent({ at, session: u.core.masterId, type: 'project/resumed', data: { by, pausedAt: had.at } });
+        await ensureSchedule(u).catch(e => warn('schedule %s: %s', u.key, String(e)));
+        try {
+            u.core.renderBoard();
+        }
+        catch { }
+        log('恢复项目 %s（%s）', u.key, by);
+        return { resumed: true, at };
+    }
+    async function ensureSchedule(u: Unit): Promise<void> {
+        const every = config.scheduleEverySeconds ?? 21600;
+        if (!every)
+            return;
+        if (pausedInfo(u.store))
+            return;
+        const sched = await scheduleService();
+        if (disposed)
+            return;
+        if (!sched) {
+            u.store.addEvent({ at: bjtIso(systemClock()), session: u.core.masterId, type: 'schedule/unavailable', data: { every } });
+            return;
+        }
+        const want = `dsh-master-dicklup 定时巡检保底（每 ${every} 秒）`;
+        if ((await schedEntries(sched)).some(c => c.sessionId === u.core.masterId && c.title === want && c.active))
+            return;
+        if (disposed)
+            return;
+        const id = await schedCreateEvery(sched, u.core.masterId, { title: want, everySeconds: every,
+            prompt: '【这是 dsh-master-dicklup 的定时巡检保底消息，不是用户说的】请调用 dlp_patrol 看一眼有没有停滞、投递失败、待用户定、带外改动；没有就直接结束本轮，不要回复用户。' });
+        u.store.setMeta('schedule_id', String(id ?? ''));
+        u.store.addEvent({ at: bjtIso(systemClock()), session: u.core.masterId, type: 'schedule/created', data: { id, every } });
+    }
+    async function reconcileSchedules(u: Unit): Promise<void> {
+        if (!u.project)
+            return;
+        const sched = await scheduleService();
+        if (!sched)
+            throw new Error('宿主定时服务不可用（schedule 未注册），巡检保底对账待重试');
+        if (disposed)
+            throw new Error('插件正在停用，巡检保底对账留待重启重放');
+        const entries = await schedEntries(sched);
+        const stale = new Set(stalePatrolScheduleIds(entries, u.core.masterId, id => u.store.getSession(id)));
+        const cur = u.core.masterId;
+        for (const c of entries) {
+            if (!stale.has(c.id))
+                continue;
+            try {
+                await schedDelete(sched, c);
+                u.store.addEvent({ at: bjtIso(systemClock()), session: cur, type: c.sessionId === cur ? 'schedule/deduped' : 'schedule/removed-handover', data: { id: c.id, oldSession: c.sessionId } });
+            }
+            catch (e) {
+                u.store.addEvent({ at: bjtIso(systemClock()), session: cur, type: 'schedule/remove-failed', data: { id: c.id, oldSession: c.sessionId, error: e instanceof Error ? e.message : String(e) } });
+                throw e;
+            }
+        }
+        await ensureSchedule(u);
+    }
+    const reply = (code: number, v: unknown) => new Response(JSON.stringify(v), { status: code, headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' } });
+    const failed = (e: unknown) => e instanceof PanelError ? reply(e.code === 'not_found' ? 404 : 400, { error: e.message, code: e.code }) : reply(500, { error: String((e as Error)?.message ?? e) });
+    const unitByQuery = (q: URLSearchParams): Unit => { const p = q.get('project'); if (!p)
+        return legacy; const u = units.get(p); if (!u || !u.project)
+        throw new PanelError('not_found', `没有项目 ${p}`); return u; };
+    let hostCwds = { at: 0, map: new Map<string, string>() };
+    const hostCwd = async (sid: string): Promise<string | undefined> => {
+        if (Date.now() - hostCwds.at > 5000 || !hostCwds.map.has(sid)) {
+            try {
+                const res: any = await (ctx as any).sessionController.list({}, AbortSignal.timeout(5000));
+                hostCwds = { at: Date.now(), map: new Map((res?.items ?? []).map((x: any) => [String(x.sessionId), String(x.cwd ?? '')])) };
+            }
+            catch { }
+        }
+        return hostCwds.map.get(sid) || undefined;
+    };
+    const unitForSession = async (sid: string): Promise<Unit> => {
+        const u = unitOf(sid);
+        if (u)
+            return u;
+        const cwd = await hostCwd(sid);
+        if (cwd) {
+            try {
+                const p = registry.find(cwd);
+                const pu = p ? units.get(p.id) : undefined;
+                if (pu)
+                    return pu;
+            }
+            catch { }
+        }
+        return legacy;
+    };
+    const unitFor = async (q: URLSearchParams): Promise<Unit> => q.get('project') ? unitByQuery(q) : q.get('session') ? unitForSession(q.get('session')!) : legacy;
+    const projectList = () => unitList().filter(u => u.project).map(u => ({ id: u.project!.id, root: u.project!.root, master: u.project!.master }));
+    const getRoute = (p: string, fn: (q: URLSearchParams) => Promise<unknown> | unknown) => ctx.effect(() => ctx.connection.fetch.register({ path: p, methods: ['GET'], requestBody: 'buffered',
+        fetch: async (req: Request) => { try {
+            return reply(200, await fn(new URL(req.url).searchParams));
+        }
+        catch (e) {
+            return failed(e);
+        } } }));
+    const nextScheduleOf = async (u: Unit): Promise<string | null> => {
+        if (pausedInfo(u.store))
+            return null;
+        const sched = scheduleRef ?? (() => { try {
+            return ctx.get?.('schedule');
+        }
+        catch {
+            return undefined;
+        } })();
+        if (!sched)
+            return null;
+        try {
+            const at = (await schedEntries(sched)).filter(c => c.sessionId === u.core.masterId && c.active && c.title.startsWith('dsh-master-dicklup 定时巡检保底'))
+                .map(c => c.scheduledAt ?? '').filter(Boolean).sort();
+            return at[0] ?? null;
+        }
+        catch {
+            return null;
+        }
+    };
+    const waitingView = async (u: Unit) => {
+        const list = waiting.list().filter(w => {
+            const row = u.store.getSession(w.session);
+            if (row && (row.role === 'retired' || row.status !== 'active'))
+                return false;
+            const o = unitOf(w.session);
+            return u.project ? o === u : (!o || o === u);
+        });
+        let host = new Map<string, string>();
+        if (list.some(w => !u.store.getSession(w.session))) {
+            try {
+                const res: any = await (ctx as any).sessionController.list({}, AbortSignal.timeout(5000));
+                host = new Map((res?.items ?? []).map((x: any) => [String(x.sessionId), String(x.projections?.values?.title ?? '')]));
+            }
+            catch { }
+        }
+        return list.map(w => ({ session: w.session, title: waitTitle(w.session, u.store.getSession(w.session)?.title, host.get(w.session)), kind: w.kind, label: w.label, since: bjtStamp(w.since), minutes: Math.floor((systemClock() - w.since) / 60000), ...(w.backfilled ? { backfilled: true } : {}) }));
+    };
+    const overviewDeps = (): PulseDeps => ({ nowMs: () => systemClock(), bjtStamp, doingOf: u => masterNow.get(u.core.masterId) });
+    getRoute('/api/dsh-master-dicklup/state', async (q) => {
+        const u = await unitFor(q);
+        const sid = q.get('session');
+        const notOpened = !!sid && !u.project && !legacy.core.roleOf(sid) && projectList().length > 0;
+        const waitingList = await waitingView(u);
+        const statusBar = u.panel.statusBar({ doing: masterNow.get(u.core.masterId), waitingCount: waitingList.length, nextSchedule: await nextScheduleOf(u) });
+        const panelState = u.panel.state({ view: q.get('view') ?? undefined, from: q.get('from') ?? undefined, to: q.get('to') ?? undefined });
+        let pulse: ReturnType<typeof projectPulse> | undefined;
+        if (u.project) {
+            try {
+                pulse = projectPulse(u, overviewDeps(), q.get('view') === 'all' ? { panelAll: panelState } : {});
+            }
+            catch {
+                pulse = undefined;
+            }
+        }
+        let stream: ReturnType<typeof projectStream> | undefined;
+        let streamError: string | undefined;
+        if (u.project) {
+            try {
+                stream = projectStream(u, overviewDeps());
+            }
+            catch (e) {
+                streamError = String((e as Error)?.message ?? e);
+            }
+        }
+        return { waiting: waitingList, statusBar, ...panelState, sessions: u.panel.sessionsView(),
+            master: u.core.masterId, authority: u.core.authority(), ...(u.project ? { project: { id: u.project.id, root: u.project.root, master: u.project.master, master_epoch: u.project.master_epoch } } : {}),
+            ...(u.project ? { handover: u.core.handoverPanel() } : {}),
+            unenrolled: u.project ? u.panel.unenrolled() : [], gateIndex: u.panel.gateIndex(), askIndex: u.panel.askIndex(), notOpened, projects: notOpened ? projectList() : [],
+            ...(u.project && pausedInfo(u.store) ? { paused: pausedView(u) } : {}),
+            ...(pulse ? { pulse } : {}),
+            ...(stream ? { stream } : {}),
+            ...(streamError ? { streamError } : {}),
+            ...(u === legacy && legacyArchived ? { archived: { at: (x => x ? bjtStamp(Date.parse(x)) : null)(legacy.store.getMeta('archived_at')) } } : {}) };
+    });
+    getRoute('/api/dsh-master-dicklup/thread', async (q) => (await unitFor(q)).panel.thread(q.get('task') || null));
+    getRoute('/api/dsh-master-dicklup/handover', async (q) => (await unitFor(q)).core.handoverPanel());
+    getRoute('/api/dsh-master-dicklup/sessions', async (q) => (await unitFor(q)).panel.sessionsView());
+    getRoute('/api/dsh-master-dicklup/models', async (q) => (await unitFor(q)).panel.modelsView());
+    getRoute('/api/dsh-master-dicklup/usage', async (q) => (await unitFor(q)).panel.usageView());
+    getRoute('/api/dsh-master-dicklup/overview', () => buildOverview(unitList().filter(u => u.project), overviewDeps(), legacyMode === 'off' ? null : legacy.core.masterId));
+    getRoute('/api/dsh-master-dicklup/projects', () => ({ projects: projectList(), legacyMaster: legacyMode === 'off' ? null : legacy.core.masterId }));
+    getRoute('/api/dsh-master-dicklup/search', async (q) => searchProject(await unitFor(q), q.get('q') ?? ''));
+    getRoute('/api/dsh-master-dicklup/whoami', async (q) => { const sid = q.get('session') ?? ''; const u = await unitForSession(sid); return { role: u.core.roleOf(sid) ?? null, master: u.core.masterId, project: u.project?.id ?? null }; });
+    getRoute('/api/dsh-master-dicklup/refs', async (q) => { const u = await unitFor(q); return { master: u.core.masterId, project: u.project?.id ?? null, gateIndex: u.panel.gateIndex(), askIndex: u.panel.askIndex() }; });
+    getRoute('/api/dsh-master-dicklup/candidates', q => { const s = q.get('session') ?? ''; const u = unitOf(s); return { tasks: u ? u.attrib.candidatesFor(s) : [] }; });
+    getRoute('/api/dsh-master-dicklup/turn', q => { const s = q.get('session') ?? ''; return (unitOf(s) ?? legacy).panel.turnFull(s, Number(q.get('turn'))); });
+    getRoute('/api/dsh-master-dicklup/turns', q => { const s = q.get('session') ?? ''; const u = unitOf(s); return { turns: u ? u.attrib.turnsOf(s) : [] }; });
+    ctx.effect(() => ctx.connection.fetch.register({ path: '/api/dsh-master-dicklup/action', methods: ['POST'], requestBody: 'buffered', fetch: async (req: Request) => {
+            const bad = checkPost(req);
+            if (bad) {
+                await drain(req, PANEL_LIMITS.actionBytes);
+                return reply(403, { error: bad, code: 'forbidden' });
+            }
+            const raw = await readLimited(req, PANEL_LIMITS.actionBytes);
+            if (raw === 'too_large')
+                return reply(413, { error: '请求体太大', code: 'too_large' });
+            let body: unknown;
+            try {
+                body = JSON.parse(raw.toString('utf8'));
+            }
+            catch {
+                return reply(400, { error: '不是合法 JSON', code: 'bad_json' });
+            }
+            const a = validateAction(body);
+            if ('error' in a)
+                return reply(400, { error: a.error, code: 'bad_action' });
+            try {
+                const u = await unitFor(new URL(req.url).searchParams);
+                if (u === legacy && legacyArchived)
+                    return reply(409, { error: '旧单元已存档（只读），不能再改', code: 'archived' });
+                if (u === legacy && legacyMode === 'off')
+                    return reply(409, { error: '没有启用旧单元：先用「迪乐普总管」预设新建会话开张一个项目', code: 'legacy-off' });
+                if (a.action === 'pause')
+                    return reply(200, { ok: true, ...await pauseUnit(u, 'user', a.reason) });
+                if (a.action === 'resume')
+                    return reply(200, { ok: true, ...await resumeUnit(u, 'user') });
+                if (a.action === 'handover_confirm')
+                    return reply(200, await u.core.userConfirmHandover({ offerId: a.offerId, expectedEpoch: a.expectedEpoch, successorSession: a.successorSession, confirm: true }));
+                if (a.action === 'handover_cancel')
+                    return reply(200, await u.core.userCancelHandover({ offerId: a.offerId, reason: a.reason }));
+                if (a.action === 'handover_replay')
+                    return reply(200, await u.core.userReplayHandoverOutbox({ offerId: a.offerId }));
+                return reply(200, await u.panel.act(a));
+            }
+            catch (e) {
+                return failed(e);
+            }
+        } }));
+    if (config.debugControl)
+        registerDebug(ctx, { units, legacy, unitOf, ports, heavy, registry, waiting, rescanWaiting, onSessionCreated, startup, openLog });
+}
+async function hostHistory(ctx: any, sid: string): Promise<unknown[]> {
+    const out: unknown[] = [];
+    await ctx.sessionPersistence.flush();
+    const h = await ctx.sessionPersistence.open(sid, 'read');
+    try {
+        for (let o = 0;;) {
+            const { events } = await h.read(o, 512);
+            if (!events.length)
+                break;
+            for (const e of events) {
+                if (e.type === 'user/message')
+                    out.push({ type: e.type, id: e.data?.id, source: e.data?.source?.kind, text: (e.data?.content ?? []).map((c: any) => c.text ?? '').join('') });
+                else if (e.type === 'assistant/message')
+                    out.push({ type: e.type, text: (e.data?.message?.content ?? []).map((c: any) => c.text ?? '').join('') });
+                else if (e.type === 'tool/call' || e.type === 'tool/result')
+                    out.push({ type: e.type, data: JSON.stringify(e.data).slice(0, e.type === 'tool/result' ? 8000 : 600) });
+            }
+            o += events.length;
+        }
+    }
+    finally {
+        if (typeof h[Symbol.asyncDispose] === 'function')
+            await h[Symbol.asyncDispose]();
+        else
+            await h.close?.();
+    }
+    return out;
+}
+function registerLockedDebug(ctx: any): void {
+    const json = (res: ServerResponse, code: number, v: unknown) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(v)); };
+    const body = (req: IncomingMessage) => new Promise<any>((ok, bad) => { let s = ''; req.on('data', c => { s += c; if (s.length > 131072)
+        bad(new Error('too big')); }); req.on('end', () => { try {
+        ok(s ? JSON.parse(s) : {});
+    }
+    catch (e) {
+        bad(e);
+    } }); });
+    ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/dsh-master-dicklup-debug', auth: 'anonymous', handler: async (req: IncomingMessage, res: ServerResponse) => {
+            try {
+                const host = (req.headers.host ?? '').replace(/:\d+$/, '');
+                if (host !== '127.0.0.1' && host !== 'localhost')
+                    return json(res, 403, { error: 'loopback only' });
+                const url = new URL(req.url ?? '/', 'http://x');
+                const p = url.pathname.slice('/dsh-master-dicklup-debug'.length);
+                if (p === '/ready')
+                    return json(res, 200, { ready: true, locked: true });
+                if (p === '/history')
+                    return json(res, 200, await hostHistory(ctx, url.searchParams.get('sessionId') ?? MASTER_ID));
+                if (p === '/prompt') {
+                    const b = await body(req);
+                    return json(res, 200, await ctx.sessionController.prompt({ requestId: b.requestId ?? `dbg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, sessionId: b.sessionId, mode: b.mode ?? 'queue', content: [{ type: 'text', text: b.text }] }, AbortSignal.timeout(30000)));
+                }
+                return json(res, 503, { error: 'dsh-master-dicklup 在降级模式（状态目录被占着）', locked: true });
+            }
+            catch (e: any) {
+                return json(res, 500, { error: String(e?.message ?? e) });
+            }
+        } }));
+}
+function registerDebug(ctx: any, d: {
+    units: Map<string, Unit>;
+    legacy: Unit;
+    unitOf: (s?: string) => Unit | undefined;
+    ports: DshPorts;
+    heavy: HeavyQueue;
+    registry: ProjectRegistry;
+    waiting: WaitingTracker;
+    rescanWaiting: () => Promise<unknown>;
+    onSessionCreated: (s: any) => Promise<unknown>;
+    startup: {
+        ready: boolean;
+    };
+    openLog: unknown[];
+}): void {
+    const { waiting, rescanWaiting, ports } = d;
+    const json = (res: ServerResponse, code: number, v: unknown) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(v)); };
+    const body = (req: IncomingMessage) => new Promise<any>((ok, bad) => {
+        let s = '';
+        req.on('data', c => { s += c; if (s.length > 131072)
+            bad(new Error('too big')); });
+        req.on('end', () => { try {
+            ok(s ? JSON.parse(s) : {});
+        }
+        catch (e) {
+            bad(e);
+        } });
+    });
+    ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: '/dsh-master-dicklup-debug', auth: 'anonymous', handler: async (req: IncomingMessage, res: ServerResponse) => {
+            try {
+                const host = (req.headers.host ?? '').replace(/:\d+$/, '');
+                if (host !== '127.0.0.1' && host !== 'localhost')
+                    return json(res, 403, { error: 'loopback only' });
+                const url = new URL(req.url ?? '/', 'http://x');
+                const p = url.pathname.slice('/dsh-master-dicklup-debug'.length);
+                const pj = url.searchParams.get('project');
+                const u = pj ? d.units.get(pj) : d.legacy;
+                if (!u)
+                    return json(res, 404, { error: `没有项目 ${pj}` });
+                const { core, store, mem, patrol } = u;
+                if (p === '/state')
+                    return json(res, 200, core.snapshot());
+                if (p === '/ready')
+                    return json(res, 200, { ready: d.startup.ready });
+                if (p === '/open-log')
+                    return json(res, 200, d.openLog);
+                if (p === '/projects')
+                    return json(res, 200, { registry: d.registry.list(), units: [...d.units.keys()] });
+                if (p === '/patrol')
+                    return json(res, 200, { result: patrol.tick(), findings: patrol.findings() });
+                if (p === '/schedules') {
+                    const sc = ctx.get?.('schedule');
+                    return json(res, 200, sc ? (await sc.catalog()).map((c: any) => { const e = normEntry(c); return { ...c, sessionId: e.sessionId, status: e.active ? 'active' : 'inactive', rawStatus: c.status }; }) : null);
+                }
+                if (p === '/mem')
+                    return json(res, 200, { devlog: mem.listDevlog().map(r => mem.indexLine(r)), memories: mem.listMemories(), check: mem.check(), docs: mem.docs.root });
+                if (p === '/events')
+                    return json(res, 200, store.events({ type: url.searchParams.get('type') ?? undefined }).map(e => ({ ...e, data: JSON.parse(e.data) })));
+                if (p === '/heavy')
+                    return json(res, 200, d.legacy.store.heavyJobs());
+                if (p === '/waiting')
+                    return json(res, 200, waiting.list());
+                if (p === '/waiting-rescan') {
+                    for (const w of waiting.list())
+                        if (w.backfilled)
+                            waiting.end(w.key);
+                    return json(res, 200, { result: await rescanWaiting(), waiting: waiting.list() });
+                }
+                if (p === '/waiting-forget') {
+                    for (const w of waiting.list())
+                        waiting.end(w.key);
+                    return json(res, 200, { ok: true });
+                }
+                if (p === '/model') {
+                    const sid = url.searchParams.get('sessionId') ?? '';
+                    const pick = (v: any) => v && typeof v.provider === 'string' && typeof v.model === 'string' ? { provider: v.provider, model: v.model } : null;
+                    let current = null;
+                    if (sid) {
+                        const r = await (ctx as any).sessionController.resolveAgent(sid);
+                        if (!('error' in r)) {
+                            try {
+                                current = pick(r.agent.model?.current?.());
+                            }
+                            catch { }
+                        }
+                    }
+                    let def = null;
+                    try {
+                        def = pick(await ctx.get?.('agentDefaultModel')?.currentSelection?.());
+                    }
+                    catch { }
+                    return json(res, 200, { supported: await ports.modelSupported(sid || 'master'), current, default: def });
+                }
+                if (p === '/host-sessions')
+                    return json(res, 200, await (ctx as any).sessionController.list({}, AbortSignal.timeout(10000)));
+                if (p === '/status')
+                    return json(res, 200, { [core.masterId]: ports.status(core.masterId), ...Object.fromEntries(store.listSessions().map(s => [s.id, ports.status(s.id)])) });
+                if (p === '/history')
+                    return json(res, 200, await hostHistory(ctx, url.searchParams.get('sessionId') ?? core.masterId));
+                if (req.method !== 'POST')
+                    return json(res, 405, {});
+                if (p === '/redeliver') {
+                    const b = await body(req);
+                    const dl = store.getDelivery(b.key);
+                    if (!dl)
+                        return json(res, 404, { error: 'no such delivery' });
+                    return json(res, 200, { result: await ports.deliver({ to: dl.to_id, messageId: `dsh-master-dicklup:${dl.key}`, text: dl.text, mode: dl.mode, summary: dl.summary }) });
+                }
+                if (p === '/create') {
+                    const b = await body(req);
+                    const ws = await ctx.workspaceRegistry.create(b.cwd);
+                    const v = await ctx.sessionController.create({ sessionId: b.id, workspaceId: ws.id, ...(b.preset ? { agentPreset: b.preset } : {}) });
+                    return json(res, 200, v);
+                }
+                if (p === '/select-preset') {
+                    const b = await body(req);
+                    const r = await ctx.sessionController.resolveAgent(b.sessionId);
+                    if ('error' in r)
+                        return json(res, 404, { error: r.error?.code });
+                    const presets = ctx.get?.('agentPresets');
+                    if (!presets?.select)
+                        return json(res, 500, { error: 'agentPresets 服务不在' });
+                    return json(res, 200, { selected: await presets.select(r.agent, b.preset) });
+                }
+                if (p === '/prompt') {
+                    const b = await body(req);
+                    const v = await ctx.sessionController.prompt({ requestId: b.requestId ?? `dbg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`, sessionId: b.sessionId, mode: b.mode ?? 'queue', content: [{ type: 'text', text: b.text }] }, AbortSignal.timeout(30000));
+                    return json(res, 200, v);
+                }
+                return json(res, 404, { p });
+            }
+            catch (e: any) {
+                return json(res, 500, { error: String(e?.message ?? e) });
+            }
+        } }));
+}
