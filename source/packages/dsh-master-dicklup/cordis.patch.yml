@@ -57,6 +57,8 @@
             config:
               waitTimeoutMs: 5000
               maxWaitTimeoutMs: 5000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: tool-skill
@@ -150,6 +152,8 @@
             config:
               waitTimeoutMs: 5000
               maxWaitTimeoutMs: 5000
+          - id: present
+            name: '@deepseek-ai/dsh-tool-present'
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
           - id: tool-skill

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import type { DeliveryPort, DeliverInput } from './delivery.ts';
 import { SOURCE_KIND } from './delivery.ts';
-import type { SessionPort, LiveStatus, AllowedRoute, ModelChoice, AllowedModels, CatalogModel } from './core.ts';
+import type { SessionPort, LiveStatus, AllowedRoute, ModelChoice, AllowedModels, CatalogModel, ModelProbe } from './core.ts';
 import { routeKey } from './core.ts';
 import type { PanelPort, ContentPart, TurnText } from './panel-service.ts';
 import type { Role } from './store.ts';
@@ -226,6 +226,48 @@ export class DshPorts implements DeliveryPort, SessionPort, PanelPort {
         const from = this.modelOfAgent(agent);
         await this.selectOn(agent, route);
         return from ? { from } : {};
+    }
+    async probeModel(route: AllowedRoute, timeoutMs = 20000): Promise<ModelProbe> {
+        const llm = this.ctx.get?.('llm') ?? this.ctx.llm;
+        if (!llm || typeof llm.stream !== 'function')
+            return { ok: true, skipped: true };
+        const started = Date.now();
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        const failed = (f: any, fallback: string): ModelProbe => ({
+            ok: false,
+            latencyMs: Date.now() - started,
+            failure: {
+                message: String(f?.message ?? fallback).slice(0, 200),
+                ...(typeof f?.code === 'string' && f.code ? { code: f.code } : {}),
+                ...(typeof f?.status === 'number' ? { status: f.status } : {}),
+            },
+        });
+        try {
+            const stream = llm.stream({
+                provider: route.provider,
+                model: route.model,
+                maxTokens: 8,
+                signal: controller.signal,
+                messages: [{ role: 'user', content: [{ type: 'text', text: 'ping' }] }],
+            });
+            for await (const chunk of stream) {
+                if (chunk?.type !== 'finish')
+                    continue;
+                if (chunk.reason?.kind === 'error')
+                    return failed(chunk.reason.failure, '适配器失败');
+                if (chunk.reason?.kind === 'aborted')
+                    return failed(chunk.reason.failure, '探活超时或被取消');
+                return { ok: true, latencyMs: Date.now() - started };
+            }
+            return { ok: true, latencyMs: Date.now() - started };
+        }
+        catch (e: any) {
+            return failed(e?.failure ?? e, '探活请求失败');
+        }
+        finally {
+            clearTimeout(timer);
+        }
     }
     currentModel(id: string): AllowedRoute | undefined {
         return this.modelOfAgent(this.ctx.agents.get(id));

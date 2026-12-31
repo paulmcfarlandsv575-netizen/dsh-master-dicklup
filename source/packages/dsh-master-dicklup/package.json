@@ -1,6 +1,6 @@
 {
   "name": "dsh-master-dicklup",
-  "version": "1.0.0",
+  "version": "1.0.4",
   "description": "Dicklup Master (迪乐普总管) for DeepSeek Harness: one master session per project dispatches tasks to member sessions, gates and reviews their work, handles master handover, keeps devlog memory and a persistent roadmap, guards state and shows a native board.",
   "keywords": [
     "dsh-plugin",
@@ -22,7 +22,7 @@
   },
   "repository": {
     "type": "git",
-    "url": "https://github.com/paulmcfarlandsv575-netizen/dsh-master-dicklup"
+    "url": "https://github.com/paulmcfarlandsv575-netizen/dsh-master-dicklup.git"
   },
   "type": "module",
   "main": "lib/index.js",

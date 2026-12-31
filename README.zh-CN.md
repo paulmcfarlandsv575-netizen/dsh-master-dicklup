@@ -6,11 +6,11 @@
   <img src="./assets/brand/logo_color.png" alt="Dicklup Master / 迪乐普总管" width="420">
 </picture>
 
-Dicklup Master 是面向 DeepSeek Harness（DSH）的项目总管插件。本仓库是 `1.0.0` 公开发布候选版本的仓库：根目录是可安装的已编译包，`source/` 是与其对应的公开源码快照。
+Dicklup Master 是面向 DeepSeek Harness（DSH）的项目总管插件。本仓库是 `1.0.4` 公开发布候选版本的仓库：根目录是可安装的已编译包，`source/` 是与其对应的公开源码快照。
 
 **发布状态（如实快照）：**
 
-- `dsh-master-dicklup@1.0.0` **尚未发布到 npm**。下文标为“发布后”的 npm 安装与 `npm view` 核对在维护者真正发布前不会成功。
+- 早先的公开版 `dsh-master-dicklup@1.0.0` 已发布到 npm。本仓库快照准备的是 `1.0.4`，它**尚未发布到 npm**：下文标为“发布后”的 npm 安装与 `npm view` 核对均针对 `1.0.4`，在维护者真正发布前不会成功。
 - 本快照未声称运行过 CI，也没有附带 GitHub Actions 工作流。
 - 第 7 节展示真实 DSH 宿主上运行本插件的界面截图（独立演示 profile，合成演示数据，非真实项目）；截图、`assets/` 与 `screenshots.json` 随本仓库提供，便于维护者直接核对效果，但不进入 npm tarball。
 - 尚未向 awesome-dsh-plugin 提交收录条目或 Pull Request，也未获任何收录确认。
@@ -46,7 +46,7 @@ dsh plugin --profile <profile> add dsh-master-dicklup
 固定版本：
 
 ```sh
-dsh plugin --profile <profile> add dsh-master-dicklup@1.0.0
+  dsh plugin --profile <profile> add dsh-master-dicklup@1.0.4
 ```
 
 **新发布版本的发布冷却说明：** pnpm 默认不会解析发布不足 24 小时的版本。如果 npm 提示版本太新或找不到匹配版本，请等到发布满 24 小时后再试，或明确指定一个更早发布的版本。不要为了提前安装而关闭 pnpm 的全局 release-age 保护；当前行为以 DSH 指南“新发布 npm 版本太新怎么办（release-age wait）”为准。
@@ -63,10 +63,10 @@ npm view dsh-master-dicklup version
 
 ```sh
 npm pack
-dsh plugin --profile <profile> add ./dsh-master-dicklup-1.0.0.tgz
+dsh plugin --profile <profile> add ./dsh-master-dicklup-1.0.4.tgz
 ```
 
-tarball 自带构建产物，本机不需要再编译。等 GitHub Release 真正附带可下载 tarball 后，下载得到的 `dsh-master-dicklup-1.0.0.tgz` 也可以用同样的 `dsh plugin ... add` 命令安装。本快照不声称已经存在这样的 GitHub Release。
+tarball 自带构建产物，本机不需要再编译。等 GitHub Release 真正附带可下载 tarball 后，下载得到的 `dsh-master-dicklup-1.0.4.tgz` 也可以用同样的 `dsh plugin ... add` 命令安装。本快照不声称已经存在这样的 GitHub Release。
 
 ### 3.3 升级与卸载
 
@@ -77,10 +77,10 @@ tarball 自带构建产物，本机不需要再编译。等 GitHub Release 真�
 
 ```sh
 dsh plugin --profile <profile> remove dsh-master-dicklup
-dsh plugin --profile <profile> add dsh-master-dicklup@1.0.0
+dsh plugin --profile <profile> add dsh-master-dicklup@1.0.4
 ```
 
-第二条命令的 npm 形式只在 `1.0.0` 发布后才有效；在那之前请用 §3.2 的本地 tarball 形式。卸载插件**不会**自动删除你的项目状态。清理前请先备份并检查状态目录。
+第二条命令的 npm 形式只在 `1.0.4` 发布后才有效；在那之前请用 §3.2 的本地 tarball 形式（早先的 `1.0.0` 已在 npm 上，但固定安装 `1.0.4` 仍需先发布该版本）。卸载插件**不会**自动删除你的项目状态。清理前请先备份并检查状态目录。
 
 ### 3.4 从源码构建与测试（可选）
 
@@ -144,7 +144,7 @@ pnpm assemble
 
 - 本包基于 Frank Zhu 的 `dsh-master-plugin` **v0.2.7**，按 MIT 许可证使用；包内保留原上游 `LICENSE` 文本与归属；分支版权行与声明见 `LICENSE` 和 `NOTICE.md`。
 - 本包使用公开身份 **`dsh-master-dicklup`**，运行时工具统一为 `dlp_*`。同一工具集的其他版本另行发布，不在本包内。
-- 相对 v0.2.7 的主要改动包括：统一公开身份、总管交接与轮换、带 owner 门控和提醒的持久化 roadmap，以及显式的复制式迁移 CLI。版本级摘要见 `CHANGELOG.md`。
+- 相对 v0.2.7 的主要改动包括：统一公开身份、总管交接与轮换、带 owner 门控和提醒的持久化 roadmap，以及显式的复制式迁移 CLI。`1.0.1`–`1.0.4` 更新补充了回报唤醒修复、两个 preset 的 `present` 工具、换模型前探活，以及公开版 client 模块 id 修复。版本级摘要见 `CHANGELOG.md`。
 - 本仓库还在 `source/` 提供脱敏的公开源码快照，根目录已编译包由该快照构建。内部设计笔记、任务标识与注释、内部测试，以及其他版本或其数据均不包含在 `source/` 中。
 - 上游项目已在 npm 独立发布 `dsh-master`（v0.3.0，2026-12-25）。本分支基于 **v0.2.7**，**不声称**包含上游 v0.3.0 的功能，也不复用 `dsh-master` 这个包名。
 

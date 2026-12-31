@@ -87,6 +87,16 @@ export interface CatalogModel extends AllowedRoute {
     providerName?: string;
 }
 export const routeKey = (r: AllowedRoute) => `${r.provider}/${r.model}`;
+export interface ModelProbe {
+    ok: boolean;
+    failure?: {
+        code?: string;
+        status?: number;
+        message: string;
+    } | undefined;
+    latencyMs?: number | undefined;
+    skipped?: boolean | undefined;
+}
 export interface SessionPort {
     ensureSession(input: {
         id: string;
@@ -102,6 +112,7 @@ export interface SessionPort {
     selectModel(id: string, route: AllowedRoute): Promise<{
         from?: AllowedRoute;
     }>;
+    probeModel?(route: AllowedRoute): Promise<ModelProbe>;
     currentModel(id: string): AllowedRoute | undefined;
     status(id: string): LiveStatus;
     lastAssistantText(id: string): Promise<string | undefined>;
@@ -558,7 +569,7 @@ export class Core {
                 run: (a, caller) => this.spawn(obj(a), caller) },
             { name: 'dlp_models', description: `列出能给成员挑的模型（授权清单：插件配置 memberModels.allowed，没写就用 DSH ${HOST_MODEL_SELECTION_PATH}里勾的）。给成员指定模型前先看这里；available=false 的现在用不了。`,
                 parameters: schema({}, []), run: () => this.models() },
-            { name: 'dlp_set_model', description: '给已有成员换模型（只能挑授权清单里的，只改这个成员，不动用户的全局默认）。成员正在跑时下一步就换，这一轮剩下的步骤也用新模型，提示缓存会掉 ⇒ 尽量在它空闲时换；换活换模型更好的做法是新建一个指定模型的成员。',
+            { name: 'dlp_set_model', description: '给已有成员换模型（只能挑授权清单里的，只改这个成员，不动用户的全局默认）。换之前会用 8 token 探一次这个模型：429/401 立刻出现在返回的 probe.failure（code/status）里，探活失败不会阻止换。成员正在跑时下一步就换，这一轮剩下的步骤也用新模型，提示缓存会掉 ⇒ 尽量在它空闲时换；换活换模型更好的做法是新建一个指定模型的成员。',
                 parameters: schema({ name: S('执行会话 ID 或名字'), model: S('授权清单里的 provider/model，或清单里只出现一次的模型名') }, ['name', 'model']),
                 run: (a, caller) => this.setModel(obj(a), caller) },
             { name: 'dlp_dispatch', description: '给执行会话派一件任务（轻任务 L<月日>-<序号> 或重任务 T<三位数>）。重任务必须给闸门、预计耗时、产物目录、续跑方式。同样的派活重复调用不会重复投递。可选 specs：[{spec, version}] 声明这件任务采用的共享作业规范（必须是已发布版本；同一规范只写一次、≤10 份；已有绑定只能保持一致或由 dlp_spec_upgrade 显式升版）。派活消息只列《标题》编号@v版本，成员自己用 dlp_spec_read 读正文。',
@@ -1836,6 +1847,22 @@ export class Core {
         if (!catalog.some(c => c.provider === route.provider && c.model === route.model))
             throw new ToolInputError(`模型 ${routeKey(route)} 现在用不了（DSH 模型目录里没有：提供方被删了或 key 失效）。现在能用的：${catalog.map(routeKey).join('、') || '（一个都没有）'}`);
     }
+    private async probeRoute(route: AllowedRoute): Promise<ModelProbe> {
+        if (typeof this.port.probeModel !== 'function')
+            return { ok: true, skipped: true };
+        try {
+            return await this.port.probeModel(route);
+        }
+        catch (e) {
+            return { ok: false, failure: { message: String((e as Error)?.message ?? e).slice(0, 200) } };
+        }
+    }
+    private probeSentence(p: ModelProbe): string {
+        if (p.ok)
+            return p.skipped ? '（宿主没有 llm 服务，未探活）' : `（探活通过 ${p.latencyMs ?? '?'}ms）`;
+        const bits = [p.failure?.status ? String(p.failure.status) : '', p.failure?.code ?? ''].filter(Boolean).join(' ');
+        return `（探活失败${bits ? ' ' + bits : ''}：${p.failure?.message ?? '未知原因'}）`;
+    }
     private recordModel(id: string, to: AllowedRoute, by: string, from: AllowedRoute | undefined, via: 'spawn' | 'set' | 'panel') {
         this.store.setMeta(`model:${id}`, JSON.stringify(to));
         this.store.addEvent({ at: bjtIso(this.clock()), session: id, type: 'session/model', data: { by, via, to: routeKey(to), ...(from ? { from: routeKey(from) } : {}) } });
@@ -1843,7 +1870,9 @@ export class Core {
     async setModel(a: Record<string, unknown>, caller: string) {
         const id = this.memberId(str(a, 'name', { required: true })!);
         const route = await this.resolveModel(str(a, 'model', { required: true })!, caller);
-        return this.applyModel(id, route!, caller, 'set');
+        const probe = await this.probeRoute(route!);
+        const out = await this.applyModel(id, route!, caller, 'set');
+        return { ...out, probe };
     }
     async setModelByUser(id: string, raw: string) {
         const s = this.store.getSession(id);
@@ -1855,14 +1884,15 @@ export class Core {
             throw new ToolInputError(`模型要写成 provider/model：${raw}`);
         const route = { provider, model };
         await this.requireUsable(route, id);
+        const probe = await this.probeRoute(route);
         const r = await this.applyModel(id, route, 'user', 'panel');
         if (id !== this.masterId)
             try {
                 this.systemNotify({ key: `model:${id}:${this.clock()}`, to: this.masterId, mode: 'inject', label: '用户换模型',
-                    text: `用户在看板把 ${id} 的模型换成了 ${routeKey(route)}${r.from ? `（原来是 ${routeKey(r.from)}）` : ''}。以用户选的为准：除非用户之后亲口让你换，别自己用 dlp_set_model 改回去。` });
+                    text: `用户在看板把 ${id} 的模型换成了 ${routeKey(route)}${r.from ? `（原来是 ${routeKey(r.from)}）` : ''}${this.probeSentence(probe)}。以用户选的为准：除非用户之后亲口让你换，别自己用 dlp_set_model 改回去。` });
             }
             catch { }
-        return r;
+        return { ...r, probe };
     }
     private async applyModel(id: string, route: AllowedRoute, by: string, via: 'set' | 'panel') {
         const running = this.port.status(id) === 'running';
@@ -3330,7 +3360,7 @@ export class Core {
                 else {
                     notice = `\n\n——回执 v${ver} · 仅文本/未附证据（未机器校验）·digest ${dg}`;
                 }
-                const quiet = state === '进展' || state === '等待';
+                const quiet = state === '进展' && !ask;
                 const lightAutoClosed = cur2.kind === 'light' && state === '完成';
                 const roadmapHint = lightAutoClosed ? this.roadmap.nudgeHint() : null;
                 const text = `${body ? `${line}\n${clipBody(body)}` : line}${lightAutoClosed ? `\n\n【轻任务 ${task} 已按「完成」结案。你核对完产物后用 dlp_review 记一笔（通过 / 打回），看板时间线上才看得到验收】` : ''}${roadmapHint ? `\n\n${roadmapHint}` : ''}${notice}`;
@@ -3498,7 +3528,7 @@ export class Core {
         const at = bjtIso(now);
         const line = `[${task}] 状态=${state} ｜时间：${bjtStamp(now)} ｜当前动作：${action}${ask ? ` ｜要你定：${ask}` : ''}`;
         const closed = TERMINAL_TASK_STATES.has(cur.state);
-        const quiet = closed || state === '进展' || state === '等待';
+        const quiet = closed || (state === '进展' && !ask);
         const lateNote = closed ? `【已结案任务的迟到回报：${task} 已是「${cur.state}」，这条回报不改任务状态】\n` : '';
         let ev: NormalizedEvidence | null = null;
         if (a.evidence !== undefined) {

@@ -6,11 +6,11 @@
   <img src="./assets/brand/logo_color.png" alt="Dicklup Master / 迪乐普总管" width="420">
 </picture>
 
-Public repository for the `1.0.0` release candidate of the Dicklup Master plugin for DeepSeek Harness (DSH): the installable compiled package at the repository root plus its public source snapshot under `source/`.
+Public repository for the `1.0.4` release candidate of the Dicklup Master plugin for DeepSeek Harness (DSH): the installable compiled package at the repository root plus its public source snapshot under `source/`.
 
 **Release status (honest snapshot):**
 
-- `dsh-master-dicklup@1.0.0` has **not been published to npm yet**. The `npm view` check and commands marked “after publication” below cannot succeed until the maintainers publish it.
+- The earlier public release `dsh-master-dicklup@1.0.0` has been published to npm. This repository snapshot prepares `1.0.4`, which has **not been published to npm yet**: the `npm view` check and commands marked “after publication” below are for `1.0.4` and cannot succeed until the maintainers publish it.
 - No CI run is claimed for this snapshot, and no GitHub Actions workflow is included.
 - Section 7 shows interface screenshots from a real DSH host running this plugin on an isolated demo profile with synthetic demo data (not a real project); the screenshots, `assets/` and `screenshots.json` are shipped with this repository for direct review and are not part of the npm tarball.
 - No awesome-dsh-plugin listing or pull request has been submitted or confirmed.
@@ -46,7 +46,7 @@ dsh plugin --profile <profile> add dsh-master-dicklup
 To pin the release:
 
 ```sh
-dsh plugin --profile <profile> add dsh-master-dicklup@1.0.0
+  dsh plugin --profile <profile> add dsh-master-dicklup@1.0.4
 ```
 
 **Release-age note:** pnpm normally refuses to resolve a version published in the last 24 hours. If npm reports a freshly published package as too new or cannot find a matching version, wait until it is older than 24 hours and retry, or explicitly pin an older published version. Do not disable pnpm’s global release-age protection just to install sooner; see the DSH guide “When a fresh npm release is too new” for current behaviour.
@@ -63,10 +63,10 @@ This repository contains the compiled package at its root. From a checkout, crea
 
 ```sh
 npm pack
-dsh plugin --profile <profile> add ./dsh-master-dicklup-1.0.0.tgz
+dsh plugin --profile <profile> add ./dsh-master-dicklup-1.0.4.tgz
 ```
 
-The tarball is self-contained; no build on your machine is required. After a GitHub Release with a downloadable tarball exists, the downloaded `dsh-master-dicklup-1.0.0.tgz` can be installed with the same `dsh plugin ... add` command. No GitHub Release is claimed to exist for this snapshot.
+The tarball is self-contained; no build on your machine is required. After a GitHub Release with a downloadable tarball exists, the downloaded `dsh-master-dicklup-1.0.4.tgz` can be installed with the same `dsh plugin ... add` command. No GitHub Release is claimed to exist for this snapshot.
 
 ### 3.3 Upgrade and uninstall
 
@@ -77,10 +77,10 @@ The tarball is self-contained; no build on your machine is required. After a Git
 
 ```sh
 dsh plugin --profile <profile> remove dsh-master-dicklup
-dsh plugin --profile <profile> add dsh-master-dicklup@1.0.0
+dsh plugin --profile <profile> add dsh-master-dicklup@1.0.4
 ```
 
-The npm form of the second command works only after `1.0.0` is published; use the local tarball form from section 3.2 before then. Removing the plugin does **not** automatically delete your project state. Back up and inspect the state directories before cleaning anything up.
+The npm form of the second command works only after `1.0.4` is published; use the local tarball form from section 3.2 before then (the earlier `1.0.0` release is already on npm, but pinning `1.0.4` requires it to be published first). Removing the plugin does **not** automatically delete your project state. Back up and inspect the state directories before cleaning anything up.
 
 ### 3.4 Build and test from source (optional)
 
@@ -144,7 +144,7 @@ pnpm assemble
 
 - This is a fork of `dsh-master-plugin` **v0.2.7** by Frank Zhu, used under the MIT licence. The original upstream `LICENSE` text and attribution are kept in the published package; the fork’s copyright line and notices are in `LICENSE` and `NOTICE.md`.
 - It uses the public identity **`dsh-master-dicklup`**, with runtime tools named `dlp_*`. Other editions of the same toolset are distributed separately and are not part of this package.
-- Changes relative to the v0.2.7 base include the unified public identity, master handover and rotation support, persistent roadmap with owner gating and reminders, and the explicit copy-based migration CLI. See `CHANGELOG.md` for the release-level summary.
+- Changes relative to the v0.2.7 base include the unified public identity, master handover and rotation support, persistent roadmap with owner gating and reminders, and the explicit copy-based migration CLI. The `1.0.1`–`1.0.4` updates add the report-wake fix, the `present` tool on both presets, the pre-switch model probe, and the public client bundle module id fix. See `CHANGELOG.md` for the release-level summary.
 - The repository also includes a sanitized public source snapshot under `source/`; the root compiled package is built from that snapshot. Internal design notes, task identifiers and comments, internal tests, and other editions or their data are excluded from `source/`.
 - The upstream project independently released `dsh-master` on npm (v0.3.0, 2026-12-25). This fork is based on **v0.2.7** and does **not** claim the upstream v0.3.0 features. The name `dsh-master` is not reused for this fork.
 
